@@ -106,3 +106,81 @@ def test_errors_are_friendly(run, args, msg):
     assert r.exit_code == 1, r.output
     assert msg.lower() in r.output.lower()
     assert "Traceback" not in r.output
+
+
+# --- M3: uvoz, razvrstavanje, demo -------------------------------------------------
+
+STATEMENT = "datum;opis;iznos;stanje\n03.11.2026.;KONZUM ZAGREB;-23,45;976,55\n05.11.2026.;DM DROGERIE;-10,00;966,55\n"
+
+
+def test_import_and_reimport(run, tmp_path):
+    path = tmp_path / "izvod.csv"
+    path.write_text(STATEMENT, encoding="utf-8")
+    r = run("uvoz", str(path))
+    assert r.exit_code == 0, r.output
+    assert "novih transakcija 2" in r.output and "966,55 €" in r.output
+    assert "Hrana 1" in r.output and "Nerazvrstanih: 1" in r.output
+    r = run("uvoz", str(path))
+    assert "već uvezen" in r.output
+    assert len(run("transakcija", "popis").output.split("KONZUM")) == 2      # točno jednom
+    r = run("izvodi")
+    assert "izvod.csv" in r.output and "03.11.2026. – 05.11.2026." in r.output
+    assert "966,55 €" in run("stanje").output
+
+
+def test_import_without_balance_column(run, tmp_path):
+    path = tmp_path / "izvod.csv"
+    path.write_text("datum;opis;iznos\n03.11.2026.;LIDL;-5,00\n", encoding="utf-8")
+    r = run("uvoz", str(path))
+    assert r.exit_code == 0, r.output
+    assert "nema stupac stanja" in r.output
+    assert "Nema poznatog stanja" in run("stanje").output
+    path.write_text("datum;opis;iznos\n04.11.2026.;LIDL;-5,00\n", encoding="utf-8")
+    r = run("uvoz", str(path), "--zavrsno-stanje", "250", "--do", "30.11.2026.")
+    assert r.exit_code == 0, r.output
+    assert "Stanje računa na 30.11.2026.: 250,00 €" in r.output
+
+
+def test_import_other_bank_format(run):
+    from pathlib import Path
+    data = Path(__file__).resolve().parent.parent / "data"
+    r = run("uvoz", str(data / "primjer_banka.csv"), "--format", str(data / "formats" / "primjer_banka.toml"))
+    assert r.exit_code == 0, r.output
+    assert "novih transakcija 4" in r.output and "2.514,56 €" in r.output
+
+
+def test_import_errors_are_friendly(run, tmp_path):
+    path = tmp_path / "los.csv"
+    path.write_text("datum;opis;iznos\n03.11.2026.;X;abc\n", encoding="utf-8")
+    for args, msg in [((str(path),), "Redak 2"), (("nema.csv",), "ne postoji"),
+                      ((str(path), "--format", "nepostoji"), "Nepoznat format")]:
+        r = run("uvoz", *args)
+        assert r.exit_code == 1 and msg in r.output and "Traceback" not in r.output
+
+
+def test_rules_and_manual_category(run, tmp_path):
+    path = tmp_path / "izvod.csv"
+    path.write_text(STATEMENT, encoding="utf-8")
+    run("uvoz", str(path))
+    assert "DM DROGERIE" in run("transakcija", "popis", "--nerazvrstano").output
+    r = run("pravilo", "dodaj", "dm drogerie", "Ostalo", "--prioritet", "5")
+    assert r.exit_code == 0, r.output
+    assert "Razvrstano postojećih transakcija: 1" in r.output
+    assert "Nema transakcija" in run("transakcija", "popis", "--nerazvrstano").output
+    assert "dm drogerie" in run("pravilo", "popis").output
+    r = run("transakcija", "kategorija", "1", "Izlasci")
+    assert r.exit_code == 0 and "Savjet" in r.output
+    assert "KONZUM" in run("transakcija", "popis", "--kategorija", "Izlasci").output
+    r = run("kategorija", "dodaj", "Ljubimci", "--vrsta", "variable")
+    assert r.exit_code == 0 and "Ljubimci" in run("kategorija", "popis").output
+
+
+def test_demo(run, tmp_path):
+    r = run("demo", "--danas", "2026-12-16", "--mapa", str(tmp_path / "izvodi"))
+    assert r.exit_code == 0, r.output
+    assert "Dodano 8 ponavljajućih stavki" in r.output
+    assert "7 izvoda" in r.output and "01.06.2026. – 16.12.2026." in r.output
+    assert "najam za rujan nije plaćen" in r.output
+    assert len(list((tmp_path / "izvodi").glob("*.csv"))) == 7
+    r = run("demo", "--danas", "2026-12-16", "--mapa", str(tmp_path / "izvodi"))
+    assert r.exit_code == 1 and "već sadrži" in r.output

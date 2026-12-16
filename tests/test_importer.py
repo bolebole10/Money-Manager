@@ -183,3 +183,11 @@ def test_import_categorizes_by_rules_and_recurring_items(db, tmp_path):
     assert cats == {"KONZUM ZAGREB": "Hrana", "NAJAM STUDENI": "Nerazvrstano",
                     "NETFLIX.COM": "Pretplate", "PLACA ACME D.O.O.": "Nerazvrstano"}
     assert sum(r.added_by_category.values()) == 4
+
+
+def test_reimport_does_not_record_empty_batch(db, tmp_path):
+    path = write(tmp_path, "s.csv", NOVEMBER)
+    import_statement(db, path)
+    r = import_statement(db, path)
+    assert r.batch.id is None
+    assert len(db.list_import_batches()) == 1

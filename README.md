@@ -43,6 +43,44 @@ fin projekcija --mjeseci 3                  # stanje po danima, kraj mjeseca, na
 fin projekcija --stanje 500 --od 1.12.2026  # bez upisanog stanja
 ```
 
+### Uvoz izvoda i razvrstavanje
+
+```bash
+fin uvoz izvod_studeni.csv                  # CSV ili XLSX; ponovni uvoz ne stvara duplikate
+fin uvoz izvod.csv --zavrsno-stanje 812,40  # ako izvod nema stupac stanja
+fin uvoz izvod.csv --format moja_banka.toml # izvod s drugačijim stupcima
+fin izvodi                                  # popis uvezenih izvoda
+fin transakcija popis --nerazvrstano
+fin transakcija kategorija 42 Hrana --zapamti "PEKARA"   # promijeni i dodaj pravilo
+fin pravilo dodaj "DM DROGERIE" Ostalo      # odmah razvrsta i postojeće
+fin pravilo popis
+fin kategorija dodaj Ljubimci --vrsta variable
+```
+
+Zadani format izvoda je CSV sa stupcima `datum;opis;iznos;stanje`, decimalnim
+zarezom i datumima `03.11.2026.` ili `2026-11-03` (primjer: `data/primjer_izvod.csv`).
+Stupac `stanje` nije obavezan. Zadnje stanje s izvoda postaje poznato stanje računa.
+Izvod banke s drugim stupcima uvozi se uz malu TOML datoteku koja opisuje stupce,
+bez promjene koda. Primjer s odvojenim stupcima isplata i uplata:
+`data/formats/primjer_banka.toml` i `data/primjer_banka.csv`.
+
+Transakcija dobiva kategoriju ponavljajuće stavke koju prepoznaje (`--prepoznaj`), inače
+prvog pravila ključnih riječi koje odgovara opisu, inače „Nerazvrstano”. Nova baza
+već ima pravila za česte trgovine i benzinske postaje.
+
+### Probni podaci
+
+```bash
+fin --db demo.db demo
+```
+
+Naredba stvara bazu s 8 ponavljajućih stavki i izvodima za zadnjih 6 mjeseci (u mapi
+`demo_izvodi/`) i uveze ih. U izvode su namjerno ubačena odstupanja koja usklađivanje
+treba prepoznati: plaća jednom kasni 3 dana, Netflix poskupi, jedan mjesec izostane
+najam, a u zadnjem mjesecu plaća. Isti `--seed` uvijek daje iste podatke.
+
+### Zapis pravila
+
 Zapis pravila: `monthly_day:5`, `last_workday`, `nth_workday:1`,
 `weekly:2:2026-01-09` (svaka 2 tjedna od datuma), `yearly:3-14` (14.3.).
 Pomak za neradne dane: `--pomak none|next|prev`.
@@ -68,9 +106,14 @@ financije/core/      jezgra, sva logika, ne ovisi o sučelju
   models.py          model podataka
   recurrence.py      pravila ponavljanja → datumi pojavljivanja
   storage.py         SQLite pohrana
+  importer.py        uvoz izvoda (CSV, XLSX), deduplikacija
+  categorize.py      razvrstavanje po pravilima ključnih riječi
   projection.py      projekcija stanja
+  sample_data.py     generator probnih podataka (fin demo)
+financije/formats/   ugrađeni formati izvoda (TOML)
 financije/cli.py     terminalsko sučelje `fin` (Typer + Rich)
 tests/               pytest testovi za svaki modul jezgre
+data/                primjeri izvoda i formata
 docs/superpowers/    dizajn aplikacije i planovi rada
 ```
 
@@ -80,7 +123,7 @@ docs/superpowers/    dizajn aplikacije i planovi rada
 |---|---|---|
 | II. | **M1** Jezgra: model podataka, pohrana, pravila ponavljanja | ✅ |
 | II. | **M2** Osnovna projekcija stanja i terminalsko sučelje `fin` | ✅ |
-| III. | **M3** Uvoz izvoda, generator probnih podataka, razvrstavanje | planirano |
+| III. | **M3** Uvoz izvoda, generator probnih podataka, razvrstavanje | ✅ |
 | III. | **M4** Usklađivanje očekivanog i stvarnog, upozorenja | planirano |
 | III. | **M5** Projekcija od stvarnog stanja s procjenom promjenjivih troškova | planirano |
 | IV. | **M6** Sučelje u Streamlitu | planirano |

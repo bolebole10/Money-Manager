@@ -1,5 +1,6 @@
 """Terminalsko sučelje `fin`: tanki sloj iznad jezgre (financije.core)."""
 
+import sys
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -10,18 +11,27 @@ from rich.markup import escape
 from rich.table import Table
 
 from .core.calendar_hr import add_months, month_name, parse_date
-from .core.models import BalanceCheckpoint, RecurringItem, Transaction
+from .core.categorize import recategorize
+from .core.importer import ImportResult, load_format, parse_statement, save_statement
+from .core.models import CATEGORY_KINDS, BalanceCheckpoint, CategoryRule, RecurringItem, Transaction
 from .core.money import format_amount, parse_amount
 from .core.projection import project
 from .core.recurrence import describe_rule, item_occurrences, parse_rule_spec
+from .core.sample_data import create_demo
 from .core.storage import Storage, default_db_path
 
 app = typer.Typer(help="Osobne financije: očekivane stavke i projekcija stanja.",
                   no_args_is_help=True, add_completion=False)
 stavka_app = typer.Typer(help="Ponavljajuće stavke (plaća, najam, pretplate...).", no_args_is_help=True)
 transakcija_app = typer.Typer(help="Jednokratne stavke i transakcije.", no_args_is_help=True)
+kategorija_app = typer.Typer(help="Kategorije troškova i prihoda.", no_args_is_help=True)
+pravilo_app = typer.Typer(help="Pravila razvrstavanja (ključna riječ -> kategorija).", no_args_is_help=True)
 app.add_typer(stavka_app, name="stavka")
 app.add_typer(transakcija_app, name="transakcija")
+app.add_typer(kategorija_app, name="kategorija")
+app.add_typer(pravilo_app, name="pravilo")
+
+_KIND_NAMES = {"fixed": "fiksni", "variable": "promjenjivi", "income": "prihod", "other": "ostalo"}
 
 # Naredbe koje primaju iznos kao argument: bez ovoga bi se "-400" čitao kao opcija.
 NEG = {"ignore_unknown_options": True}
@@ -232,11 +242,18 @@ def transakcija_popis(
     ctx: typer.Context,
     od: str = typer.Option(None),
     do: str = typer.Option(None),
+    kategorija: str = typer.Option(None, help="Samo transakcije ove kategorije."),
+    nerazvrstano: bool = typer.Option(False, "--nerazvrstano", help="Samo nerazvrstane."),
 ):
     """Popis transakcija."""
     with open_db(ctx) as db:
         categories = {c.id: c.name for c in db.list_categories()}
         txs = db.list_transactions(optional_date(od), optional_date(do))
+        if kategorija is not None:
+            wanted = category_id(db, kategorija)
+            txs = [t for t in txs if t.category_id == wanted]
+        if nerazvrstano:
+            txs = [t for t in txs if t.category_id in (None, db.uncategorized_id())]
         if not txs:
             out().print("Nema transakcija.")
             return
@@ -247,6 +264,27 @@ def transakcija_popis(
             table.add_row(str(t.id), fmt_date(t.date), escape(t.description),
                           format_amount(t.amount_cents), escape(categories.get(t.category_id, "")))
         out().print(table)
+
+
+@transakcija_app.command("kategorija")
+def transakcija_kategorija(
+    ctx: typer.Context,
+    tx_id: int = typer.Argument(..., metavar="ID"),
+    kategorija: str = typer.Argument(..., help="Nova kategorija."),
+    zapamti: str = typer.Option(None, help="Dodaj i pravilo: transakcije s ovim tekstom ubuduće idu u tu kategoriju."),
+):
+    """Promijeni kategoriju transakcije."""
+    with open_db(ctx) as db:
+        tx = db.get_transaction(tx_id)
+        cat = category_id(db, kategorija)
+        db.set_transaction_categories({tx_id: cat})
+        console = out()
+        console.print(f"Transakcija #{tx_id} ({escape(tx.description)}) je sada u kategoriji {escape(kategorija)}.")
+        if zapamti:
+            _add_rule(db, zapamti, cat, 0)
+        else:
+            console.print(f"Savjet: da se ovo ubuduće radi samo, dodaj pravilo: "
+                          f"fin pravilo dodaj \"{escape(tx.description)}\" \"{escape(kategorija)}\"")
 
 
 @transakcija_app.command("obrisi")
@@ -335,3 +373,176 @@ def projekcija(
         console.print(f"Najniže stanje: [bold]{format_amount(p.min_balance_cents)}[/bold] dana {fmt_date(p.min_date)}")
         if p.min_balance_cents < 0:
             console.print("[bold red]Upozorenje: stanje pada ispod nule![/bold red]")
+
+
+# --- kategorije i pravila razvrstavanja ------------------------------------------
+
+@kategorija_app.command("popis")
+def kategorija_popis(ctx: typer.Context):
+    """Popis kategorija."""
+    with open_db(ctx) as db:
+        table = Table(title="Kategorije")
+        table.add_column("ID", justify="right")
+        table.add_column("Naziv")
+        table.add_column("Vrsta")
+        for c in db.list_categories():
+            table.add_row(str(c.id), escape(c.name), _KIND_NAMES[c.kind])
+        out().print(table)
+
+
+@kategorija_app.command("dodaj")
+def kategorija_dodaj(
+    ctx: typer.Context,
+    naziv: str = typer.Argument(...),
+    vrsta: str = typer.Option("variable", help="fixed | variable | income | other"),
+):
+    """Dodaj kategoriju (vrsta 'variable' ulazi u procjenu promjenjivih troškova)."""
+    with open_db(ctx) as db:
+        if vrsta not in CATEGORY_KINDS:
+            raise ValueError(f"Nepoznata vrsta '{vrsta}' (dopušteno: {', '.join(CATEGORY_KINDS)})")
+        cat = db.add_category(naziv, vrsta)
+        out().print(f"Dodana kategorija #{cat.id}: {escape(cat.name)} ({_KIND_NAMES[vrsta]})")
+
+
+def _add_rule(db: Storage, pattern: str, cat_id: int, priority: int) -> None:
+    """Dodaje pravilo i odmah ga primjenjuje na nerazvrstane transakcije."""
+    rule = db.add_category_rule(CategoryRule(None, pattern, cat_id, priority))
+    changes = recategorize(db.list_transactions(), db.list_category_rules(),
+                           db.list_recurring(active_only=True), db.uncategorized_id())
+    db.set_transaction_categories(changes)
+    out().print(f"Dodano pravilo #{rule.id}: '{escape(rule.pattern)}'. "
+                f"Razvrstano postojećih transakcija: {len(changes)}.")
+
+
+@pravilo_app.command("popis")
+def pravilo_popis(ctx: typer.Context):
+    """Popis pravila razvrstavanja (prvo ono s većim prioritetom)."""
+    with open_db(ctx) as db:
+        categories = {c.id: c.name for c in db.list_categories()}
+        rules = db.list_category_rules()
+        if not rules:
+            out().print("Nema pravila. Dodaj ih s 'fin pravilo dodaj'.")
+            return
+        table = Table(title="Pravila razvrstavanja")
+        for col in ("ID", "Ako opis sadrži", "Kategorija", "Prioritet"):
+            table.add_column(col, justify="right" if col in ("ID", "Prioritet") else "left")
+        for r in rules:
+            table.add_row(str(r.id), escape(r.pattern), escape(categories.get(r.category_id, "")), str(r.priority))
+        out().print(table)
+
+
+@pravilo_app.command("dodaj")
+def pravilo_dodaj(
+    ctx: typer.Context,
+    uzorak: str = typer.Argument(..., help="Tekst u opisu (ili regex s prefiksom re:)."),
+    kategorija: str = typer.Argument(...),
+    prioritet: int = typer.Option(0, help="Veći prioritet ima prednost."),
+):
+    """Dodaj pravilo razvrstavanja i primijeni ga na nerazvrstane transakcije."""
+    with open_db(ctx) as db:
+        _add_rule(db, uzorak, category_id(db, kategorija), prioritet)
+
+
+@pravilo_app.command("obrisi")
+def pravilo_obrisi(ctx: typer.Context, rule_id: int = typer.Argument(..., metavar="ID")):
+    """Obriši pravilo razvrstavanja."""
+    with open_db(ctx) as db:
+        db.delete_category_rule(rule_id)
+        out().print(f"Pravilo #{rule_id} obrisano.")
+
+
+# --- uvoz izvoda ------------------------------------------------------------------
+
+def _print_import(db: Storage, result: ImportResult) -> None:
+    console = out()
+    b = result.batch
+    if result.added == 0:
+        console.print(f"Izvod [bold]{escape(b.file_name)}[/bold] je već uvezen: "
+                      f"sve transakcije ({result.skipped}) već postoje, ništa nije dodano.")
+        return
+    console.print(f"Izvod [bold]{escape(b.file_name)}[/bold] ({fmt_date(b.period_from)} – {fmt_date(b.period_to)}): "
+                  f"novih transakcija {result.added}, preskočeno (već uvezeno) {result.skipped}.")
+    if result.added:
+        categories = {c.id: c.name for c in db.list_categories()}
+        counts = sorted(result.added_by_category.items(), key=lambda kv: -kv[1])
+        console.print("Razvrstano: " + ", ".join(f"{escape(categories.get(k, '—'))} {n}" for k, n in counts))
+        unsorted = result.added_by_category.get(db.uncategorized_id(), 0)
+        if unsorted:
+            console.print(f"Nerazvrstanih: {unsorted}. Pogledaj ih s 'fin transakcija popis --nerazvrstano'.")
+    if result.checkpoint:
+        console.print(f"Stanje računa na {fmt_date(result.checkpoint.date)}: "
+                      f"[bold]{format_amount(result.checkpoint.balance_cents)}[/bold]")
+
+
+@app.command("uvoz", context_settings=NEG)
+def uvoz(
+    ctx: typer.Context,
+    datoteka: Path = typer.Argument(..., help="Izvod u CSV ili XLSX formatu."),
+    format_: str = typer.Option("default", "--format", help="Ime ugrađenog formata ili putanja do .toml datoteke."),
+    zavrsno_stanje: str = typer.Option(None, "--zavrsno-stanje", help="Stanje na kraju izvoda, ako izvod nema stupac stanja."),
+    od: str = typer.Option(None, help="Početak razdoblja izvoda (zadano: prva transakcija)."),
+    do: str = typer.Option(None, help="Kraj razdoblja izvoda (zadano: zadnja transakcija)."),
+):
+    """Uvezi bankovni izvod. Ponovni uvoz istog izvoda ne stvara duplikate."""
+    with open_db(ctx) as db:
+        parsed = parse_statement(datoteka, load_format(format_))
+        closing = parse_amount(zavrsno_stanje) if zavrsno_stanje else None
+        end = optional_date(do) or parsed.period_to
+        if closing is None and not parsed.has_balance:
+            if sys.stdin.isatty():
+                answer = typer.prompt(f"Izvod nema stupac stanja. Stanje računa na {fmt_date(end)} "
+                                      "(Enter za preskok)", default="", show_default=False)
+                closing = parse_amount(answer) if answer.strip() else None
+            if closing is None:
+                out().print("Izvod nema stupac stanja, pa stanje računa nije ažurirano "
+                            "(može se zadati s --zavrsno-stanje).")
+        result = save_statement(db, parsed, closing, optional_date(od), optional_date(do))
+        _print_import(db, result)
+
+
+@app.command("izvodi")
+def izvodi(ctx: typer.Context):
+    """Popis uvezenih izvoda."""
+    with open_db(ctx) as db:
+        batches = db.list_import_batches()
+        if not batches:
+            out().print("Nema uvezenih izvoda. Uvezi ga s 'fin uvoz DATOTEKA'.")
+            return
+        table = Table(title="Uvezeni izvodi")
+        for col in ("ID", "Datoteka", "Razdoblje", "Transakcija", "Završno stanje", "Uvezeno"):
+            table.add_column(col, justify="right" if col in ("ID", "Transakcija", "Završno stanje") else "left")
+        for b in batches:
+            table.add_row(
+                str(b.id), escape(b.file_name), f"{fmt_date(b.period_from)} – {fmt_date(b.period_to)}",
+                str(db.count_import_transactions(b.id)),
+                format_amount(b.closing_balance_cents) if b.closing_balance_cents is not None else "—",
+                b.imported_at.replace("T", " "),
+            )
+        out().print(table)
+
+
+@app.command("demo")
+def demo(
+    ctx: typer.Context,
+    mapa: Path = typer.Option(None, help="Kamo spremiti generirane izvode (zadano: mapa demo_izvodi uz bazu)."),
+    danas: str = typer.Option(None, help="Zadnji dan izvoda (zadano: danas)."),
+    mjeseci: int = typer.Option(6, help="Koliko mjeseci izvoda generirati."),
+    seed: int = typer.Option(42, help="Sjeme slučajnih brojeva (isti seed = isti podaci)."),
+):
+    """Napuni praznu bazu probnim stavkama i izvodima s namjerno ubačenim odstupanjima."""
+    with open_db(ctx) as db:
+        folder = mapa or Path(ctx.obj["db"]).parent / "demo_izvodi"
+        result = create_demo(db, folder, optional_date(danas), mjeseci, seed)
+        console = out()
+        added = sum(r.added for r in result.imports)
+        unsorted = sum(r.added_by_category.get(db.uncategorized_id(), 0) for r in result.imports)
+        first, last = result.imports[0].batch, result.imports[-1].batch
+        console.print(f"Dodano {len(result.items)} ponavljajućih stavki (pogledaj ih s 'fin stavka popis').")
+        console.print(f"Generirano i uvezeno {len(result.files)} izvoda ({fmt_date(first.period_from)} – "
+                      f"{fmt_date(last.period_to)}), ukupno {added} transakcija, od toga nerazvrstanih {unsorted}.")
+        console.print(f"Izvodi su spremljeni u mapu {escape(str(folder))}.")
+        console.print(f"Stanje računa na {fmt_date(last.period_to)}: "
+                      f"[bold]{format_amount(result.imports[-1].checkpoint.balance_cents)}[/bold]")
+        console.print("\n[bold]Namjerno ubačena odstupanja[/bold] (usklađivanje ih treba prepoznati):")
+        for a in result.anomalies:
+            console.print(f"  • {fmt_date(a.due)} {escape(a.item)}: {escape(a.message)}")

@@ -357,7 +357,8 @@ class Storage:
         """Sprema izvod u jednoj transakciji baze: sve ili ništa.
 
         Transakcije čiji `fingerprint` već postoji preskaču se (ponovni ili preklapajući
-        uvoz). Vraća (izvod, broj dodanih, broj preskočenih).
+        uvoz). Izvod bez ijedne nove transakcije ne bilježi se (`batch.id` ostaje None).
+        Vraća (izvod, broj dodanih, broj preskočenih).
         """
         added = 0
         with self.conn:
@@ -381,6 +382,10 @@ class Storage:
                 if cur.rowcount:
                     tx.id = cur.lastrowid
                     added += 1
+            if added == 0:
+                # Izvod bez ijedne nove transakcije već je uvezen: ne bilježi ga ponovno.
+                self.conn.execute("DELETE FROM import_batch WHERE id = ?", (batch.id,))
+                batch.id = None
             if checkpoint is not None:
                 self.conn.execute(
                     "INSERT OR REPLACE INTO balance_checkpoint (date, balance_cents, source) VALUES (?, ?, ?)",
