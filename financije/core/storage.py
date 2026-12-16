@@ -11,8 +11,10 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
+from .categorize import validate_pattern
 from .models import (
-    CATEGORY_KINDS, BalanceCheckpoint, Category, RecurringItem, Transaction,
+    CATEGORY_KINDS, BalanceCheckpoint, Category, CategoryRule, ImportBatch, RecurringItem,
+    Transaction,
 )
 from .recurrence import rule_from_dict, rule_to_dict, validate_rule
 
@@ -28,6 +30,17 @@ DEFAULT_CATEGORIES = [
     ("Izlasci", "variable"),
     ("Ostalo", "other"),
     ("Nerazvrstano", "other"),
+]
+
+UNCATEGORIZED = "Nerazvrstano"
+
+# Zadana pravila razvrstavanja za novu bazu (uzorak, kategorija).
+# `re:\b...\b` traži cijelu riječ, da npr. INA ne odgovara riječi MARINA.
+DEFAULT_CATEGORY_RULES = [
+    ("KONZUM", "Hrana"), ("LIDL", "Hrana"), ("SPAR", "Hrana"), ("PLODINE", "Hrana"),
+    ("KAUFLAND", "Hrana"), ("TOMMY", "Hrana"), ("STUDENAC", "Hrana"), ("PEKARA", "Hrana"),
+    (r"re:\bINA\b", "Gorivo"), ("PETROL", "Gorivo"), ("TIFON", "Gorivo"), ("CRODUX", "Gorivo"),
+    ("CAFFE", "Izlasci"), ("RESTORAN", "Izlasci"), ("PIZZERIA", "Izlasci"), ("KINO", "Izlasci"),
 ]
 
 _SCHEMA = """
@@ -142,6 +155,11 @@ class Storage:
             if row is None:
                 self.conn.execute("INSERT INTO meta VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
                 self.conn.executemany("INSERT INTO category (name, kind) VALUES (?, ?)", DEFAULT_CATEGORIES)
+                self.conn.executemany(
+                    "INSERT INTO category_rule (pattern, category_id) "
+                    "SELECT ?, id FROM category WHERE name = ?",
+                    DEFAULT_CATEGORY_RULES,
+                )
 
     # --- kategorije -------------------------------------------------------
 
@@ -162,6 +180,33 @@ class Storage:
         with self.conn:
             cur = self.conn.execute("INSERT INTO category (name, kind) VALUES (?, ?)", (name.strip(), kind))
         return Category(cur.lastrowid, name.strip(), kind)
+
+    def uncategorized_id(self) -> int | None:
+        cat = self.get_category_by_name(UNCATEGORIZED)
+        return cat.id if cat else None
+
+    # --- pravila razvrstavanja --------------------------------------------
+
+    def list_category_rules(self) -> list[CategoryRule]:
+        rows = self.conn.execute(
+            "SELECT * FROM category_rule ORDER BY priority DESC, id").fetchall()
+        return [CategoryRule(r["id"], r["pattern"], r["category_id"], r["priority"]) for r in rows]
+
+    def add_category_rule(self, rule: CategoryRule) -> CategoryRule:
+        validate_pattern(rule.pattern)
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO category_rule (pattern, category_id, priority) VALUES (?, ?, ?)",
+                (rule.pattern.strip(), rule.category_id, rule.priority),
+            )
+        rule.id = cur.lastrowid
+        return rule
+
+    def delete_category_rule(self, rule_id: int) -> None:
+        with self.conn:
+            cur = self.conn.execute("DELETE FROM category_rule WHERE id = ?", (rule_id,))
+        if cur.rowcount == 0:
+            raise KeyError(f"Pravilo #{rule_id} ne postoji.")
 
     # --- ponavljajuće stavke ----------------------------------------------
 
@@ -252,16 +297,31 @@ class Storage:
             sql += " AND date <= ?"
             params.append(end.isoformat())
         rows = self.conn.execute(sql + " ORDER BY date, id", params).fetchall()
-        return [
-            Transaction(
-                id=r["id"], date=date.fromisoformat(r["date"]), amount_cents=r["amount_cents"],
-                description=r["description"], category_id=r["category_id"],
-                counterparty=r["counterparty"], import_id=r["import_id"],
-                fingerprint=r["fingerprint"], balance_after_cents=r["balance_after_cents"],
-                note=r["note"],
+        return [self._row_to_transaction(r) for r in rows]
+
+    @staticmethod
+    def _row_to_transaction(r: sqlite3.Row) -> Transaction:
+        return Transaction(
+            id=r["id"], date=date.fromisoformat(r["date"]), amount_cents=r["amount_cents"],
+            description=r["description"], category_id=r["category_id"],
+            counterparty=r["counterparty"], import_id=r["import_id"],
+            fingerprint=r["fingerprint"], balance_after_cents=r["balance_after_cents"],
+            note=r["note"],
+        )
+
+    def get_transaction(self, tx_id: int) -> Transaction:
+        row = self.conn.execute('SELECT * FROM "transaction" WHERE id = ?', (tx_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Transakcija #{tx_id} ne postoji.")
+        return self._row_to_transaction(row)
+
+    def set_transaction_categories(self, changes: dict[int, int | None]) -> None:
+        """Postavlja kategorije transakcijama: {id_transakcije: id_kategorije}."""
+        with self.conn:
+            self.conn.executemany(
+                'UPDATE "transaction" SET category_id = ? WHERE id = ?',
+                [(cat, tx) for tx, cat in changes.items()],
             )
-            for r in rows
-        ]
 
     def delete_transaction(self, tx_id: int) -> None:
         with self.conn:
@@ -285,3 +345,61 @@ class Storage:
         if r is None:
             return None
         return BalanceCheckpoint(date.fromisoformat(r["date"]), r["balance_cents"], r["source"])
+
+    # --- uvezeni izvodi -----------------------------------------------------
+
+    def save_import(
+        self,
+        batch: ImportBatch,
+        transactions: list[Transaction],
+        checkpoint: BalanceCheckpoint | None = None,
+    ) -> tuple[ImportBatch, int, int]:
+        """Sprema izvod u jednoj transakciji baze: sve ili ništa.
+
+        Transakcije čiji `fingerprint` već postoji preskaču se (ponovni ili preklapajući
+        uvoz). Vraća (izvod, broj dodanih, broj preskočenih).
+        """
+        added = 0
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT INTO import_batch (file_name, imported_at, period_from, period_to,
+                       closing_balance_cents, closing_balance_date) VALUES (?, ?, ?, ?, ?, ?)""",
+                (batch.file_name, batch.imported_at, _iso(batch.period_from), _iso(batch.period_to),
+                 batch.closing_balance_cents, _iso(batch.closing_balance_date)),
+            )
+            batch.id = cur.lastrowid
+            for tx in transactions:
+                tx.import_id = batch.id
+                cur = self.conn.execute(
+                    """INSERT OR IGNORE INTO "transaction" (date, amount_cents, description,
+                           counterparty, category_id, import_id, fingerprint,
+                           balance_after_cents, note)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (tx.date.isoformat(), tx.amount_cents, tx.description, tx.counterparty,
+                     tx.category_id, tx.import_id, tx.fingerprint, tx.balance_after_cents, tx.note),
+                )
+                if cur.rowcount:
+                    tx.id = cur.lastrowid
+                    added += 1
+            if checkpoint is not None:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO balance_checkpoint (date, balance_cents, source) VALUES (?, ?, ?)",
+                    (checkpoint.date.isoformat(), checkpoint.balance_cents, checkpoint.source),
+                )
+        return batch, added, len(transactions) - added
+
+    def list_import_batches(self) -> list[ImportBatch]:
+        rows = self.conn.execute("SELECT * FROM import_batch ORDER BY period_from, id").fetchall()
+        return [
+            ImportBatch(
+                id=r["id"], file_name=r["file_name"], imported_at=r["imported_at"],
+                period_from=_d(r["period_from"]), period_to=_d(r["period_to"]),
+                closing_balance_cents=r["closing_balance_cents"],
+                closing_balance_date=_d(r["closing_balance_date"]),
+            )
+            for r in rows
+        ]
+
+    def count_import_transactions(self, batch_id: int) -> int:
+        return self.conn.execute(
+            'SELECT COUNT(*) FROM "transaction" WHERE import_id = ?', (batch_id,)).fetchone()[0]

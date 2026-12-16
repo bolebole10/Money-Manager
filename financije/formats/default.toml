@@ -1,0 +1,18 @@
+# Zadani format izvoda (CSV ili XLSX s istim stupcima u prvom listu).
+#
+#   datum;opis;iznos;stanje
+#   03.11.2026.;KONZUM ZAGREB;-23,45;1.476,55
+#
+# Imena stupaca ne razlikuju velika i mala slova. Stupac `stanje` nije obavezan.
+
+name = "Zadani format (datum;opis;iznos;stanje)"
+delimiter = ";"
+encoding = "utf-8-sig"   # UTF-8, s ili bez BOM-a
+date_format = ""         # prazno: DD.MM.YYYY. ili ISO (2026-11-03)
+skip_rows = 0            # redaka prije zaglavlja
+
+[columns]
+date = "datum"
+description = "opis"
+amount = "iznos"
+balance = "stanje"

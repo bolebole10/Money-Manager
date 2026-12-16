@@ -85,3 +85,28 @@ class BalanceCheckpoint:
     date: date
     balance_cents: int
     source: str
+
+
+@dataclass
+class ImportBatch:
+    """Jedan uvezeni izvod: razdoblje koje pokriva i završno stanje (ako je poznato)."""
+    id: int | None
+    file_name: str
+    imported_at: str
+    period_from: date
+    period_to: date
+    closing_balance_cents: int | None = None
+    closing_balance_date: date | None = None
+
+
+@dataclass
+class CategoryRule:
+    """Pravilo razvrstavanja: ako se `pattern` nalazi u opisu, transakcija ide u kategoriju.
+
+    `pattern` je podniz (bez razlike velikih/malih slova) ili regex ako počinje s `re:`.
+    Veći `priority` ima prednost.
+    """
+    id: int | None
+    pattern: str
+    category_id: int
+    priority: int = 0

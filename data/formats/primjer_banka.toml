@@ -1,0 +1,17 @@
+# Primjer formata „neke banke”: drugačija imena stupaca, zarez kao separator,
+# datumi kao 03/11/2026, isplate i uplate u odvojenim stupcima, dva retka prije zaglavlja.
+# Uvoz: fin uvoz data/primjer_banka.csv --format data/formats/primjer_banka.toml
+
+name = "Primjer banke (Isplata/Uplata)"
+delimiter = ","
+encoding = "utf-8-sig"
+date_format = "%d/%m/%Y"
+skip_rows = 2
+
+[columns]
+date = "Datum valute"
+description = "Opis plaćanja"
+counterparty = "Primatelj/Platitelj"
+debit = "Isplata"
+credit = "Uplata"
+balance = "Stanje"

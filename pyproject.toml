@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Lokalna aplikacija za osobne financije: ponavljajuće stavke, usklađivanje s izvodom i projekcija stanja"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["typer>=0.12", "rich>=13"]
+dependencies = ["typer>=0.12", "rich>=13", "openpyxl>=3.1"]
 
 [project.scripts]
 fin = "financije.cli:app"
@@ -18,6 +18,9 @@ dev = ["pytest>=8"]
 
 [tool.setuptools.packages.find]
 include = ["financije*"]
+
+[tool.setuptools.package-data]
+financije = ["formats/*.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
