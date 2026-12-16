@@ -13,8 +13,8 @@ from pathlib import Path
 
 from .categorize import validate_pattern
 from .models import (
-    CATEGORY_KINDS, BalanceCheckpoint, Category, CategoryRule, ImportBatch, RecurringItem,
-    Transaction,
+    CATEGORY_KINDS, BalanceCheckpoint, Category, CategoryRule, ImportBatch, OccurrenceLink,
+    RecurringItem, Transaction,
 )
 from .recurrence import rule_from_dict, rule_to_dict, validate_rule
 
@@ -408,3 +408,45 @@ class Storage:
     def count_import_transactions(self, batch_id: int) -> int:
         return self.conn.execute(
             'SELECT COUNT(*) FROM "transaction" WHERE import_id = ?', (batch_id,)).fetchone()[0]
+
+    # --- veze pojavljivanja s transakcijama (usklađivanje) ------------------------
+
+    def list_links(self) -> list[OccurrenceLink]:
+        rows = self.conn.execute(
+            "SELECT * FROM occurrence_link ORDER BY due_date, recurring_item_id").fetchall()
+        return [
+            OccurrenceLink(r["recurring_item_id"], date.fromisoformat(r["due_date"]),
+                           r["transaction_id"], r["status"], bool(r["confirmed_by_user"]))
+            for r in rows
+        ]
+
+    def set_manual_link(self, item_id: int, due: date, transaction_id: int | None) -> None:
+        """Ručna odluka: transakcija je to pojavljivanje, ili (bez transakcije) „preskočeno”.
+
+        Ista transakcija ne može biti ručno povezana s dva pojavljivanja: stara veza se briše.
+        """
+        status = "matched" if transaction_id is not None else "skipped"
+        with self.conn:
+            if transaction_id is not None:
+                self.conn.execute("DELETE FROM occurrence_link WHERE transaction_id = ?", (transaction_id,))
+            self.conn.execute(
+                "INSERT OR REPLACE INTO occurrence_link VALUES (?, ?, ?, ?, 1)",
+                (item_id, due.isoformat(), transaction_id, status),
+            )
+
+    def remove_manual_link(self, item_id: int, due: date) -> None:
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM occurrence_link WHERE recurring_item_id = ? AND due_date = ? "
+                "AND confirmed_by_user = 1", (item_id, due.isoformat()))
+        if cur.rowcount == 0:
+            raise KeyError(f"Za stavku #{item_id} na {due:%d.%m.%Y.} nema ručne odluke.")
+
+    def replace_auto_links(self, links: list[OccurrenceLink]) -> None:
+        """Briše sve automatske veze i sprema nove; ručne ostaju netaknute."""
+        with self.conn:
+            self.conn.execute("DELETE FROM occurrence_link WHERE confirmed_by_user = 0")
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO occurrence_link VALUES (?, ?, ?, 'matched', 0)",
+                [(l.recurring_item_id, l.due_date.isoformat(), l.transaction_id) for l in links],
+            )

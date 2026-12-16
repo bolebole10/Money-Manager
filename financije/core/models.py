@@ -110,3 +110,17 @@ class CategoryRule:
     pattern: str
     category_id: int
     priority: int = 0
+
+
+@dataclass
+class OccurrenceLink:
+    """Odluka o jednom pojavljivanju stavke: povezana transakcija ili „preskočeno”.
+
+    `confirmed_by_user` = ručna odluka (usklađivanje je nikad ne gazi);
+    inače je par automatski pronađen i preračunava se pri svakom usklađivanju.
+    """
+    recurring_item_id: int
+    due_date: date
+    transaction_id: int | None
+    status: str                  # matched | skipped
+    confirmed_by_user: bool = False
