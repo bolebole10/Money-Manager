@@ -5,3 +5,6 @@ __pycache__/
 *.egg-info/
 build/
 demo_izvodi/
+# poveznice koje Streamlit sam stvara
+.agents/
+.claude/skills/

@@ -9,7 +9,25 @@ troškova. Svi podaci ostaju na korisnikovu računalu (SQLite).
 
 Kolegij *Programiranje: skriptni jezici*, Tehnički fakultet u Rijeci, 2026./27.
 
-## Instalacija
+## Brzo pokretanje
+
+Potreban je samo Python 3.12 ili noviji. U mapi projekta:
+
+```bash
+python3 pokreni.py
+```
+
+Skripta sama stvori virtualno okruženje, instalira ovisnosti (prvi put oko minutu),
+napravi probnu bazu `demo.db` s izvodima za zadnjih 6 mjeseci i otvori sučelje u
+pregledniku (http://localhost:8501). Zaustavlja se s Ctrl+C. Na Windowsima: `python pokreni.py`.
+
+```bash
+python3 pokreni.py --novi-demo     # probni podaci ispočetka
+python3 pokreni.py --baza moja.db  # druga baza, bez probnih podataka
+python3 pokreni.py --testovi       # automatski testovi
+```
+
+## Instalacija (ručno)
 
 ```bash
 python3 -m venv .venv
@@ -127,11 +145,12 @@ financije/core/      jezgra, sva logika, ne ovisi o sučelju
   projection.py      projekcija stanja
   sample_data.py     generator probnih podataka (fin demo)
 financije/formats/   ugrađeni formati izvoda (TOML)
-financije/cli.py     terminalsko sučelje `fin` (Typer + Rich)
+financije/cli.py     terminalsko sučelje `fin` (Typer + Rich), i kao `python -m financije`
 financije/ui/app.py  sučelje u pregledniku (Streamlit), `fin ui`
 tests/               pytest testovi za svaki modul jezgre
 data/                primjeri izvoda i formata
 docs/superpowers/    dizajn aplikacije i planovi rada
+pokreni.py           pokretanje cijele aplikacije jednom naredbom
 ```
 
 ## Stanje po milestoneima

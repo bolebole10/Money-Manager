@@ -1,8 +1,11 @@
 """Terminalsko sučelje `fin`: tanki sloj iznad jezgre (financije.core)."""
 
 import os
+import socket
 import subprocess
 import sys
+import time
+import webbrowser
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -554,15 +557,36 @@ def demo(
 def ui(
     ctx: typer.Context,
     port: int = typer.Option(8501, help="Port lokalnog web poslužitelja."),
+    preglednik: bool = typer.Option(True, "--preglednik/--bez-preglednika",
+                                    help="Otvori preglednik kad se sučelje pokrene."),
 ):
     """Otvori sučelje u pregledniku (Streamlit)."""
     app_path = Path(__file__).resolve().parent / "ui" / "app.py"
     db = Path(ctx.obj["db"]).resolve()
-    out().print(f"Pokrećem sučelje nad bazom {escape(str(db))} na http://localhost:{port} (Ctrl+C za kraj).")
+    url = f"http://localhost:{port}"
+    out().print(f"Pokrećem sučelje nad bazom {escape(str(db))} na {url} (Ctrl+C za kraj).")
     env = {**os.environ, "FINANCIJE_DB": str(db)}
+    # headless: Streamlit tada ne pita za email pri prvom pokretanju; preglednik otvaramo sami.
+    proc = subprocess.Popen([sys.executable, "-m", "streamlit", "run", str(app_path),
+                             "--server.port", str(port), "--server.headless", "true",
+                             "--browser.gatherUsageStats", "false", "--client.toolbarMode", "minimal"],
+                            env=env)
     try:
-        subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path),
-                        "--server.port", str(port), "--browser.gatherUsageStats", "false",
-                        "--client.toolbarMode", "minimal"], env=env)
+        if preglednik and _wait_for_port(port, proc):
+            webbrowser.open(url)
+        proc.wait()
     except KeyboardInterrupt:
-        pass
+        proc.terminate()
+        proc.wait()
+
+
+def _wait_for_port(port: int, proc: subprocess.Popen, timeout: float = 30) -> bool:
+    """Čeka da poslužitelj počne slušati na portu (ili da proces završi)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and proc.poll() is None:
+        with socket.socket() as sock:
+            sock.settimeout(0.5)
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        time.sleep(0.3)
+    return False
