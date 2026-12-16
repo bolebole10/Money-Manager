@@ -79,6 +79,22 @@ Naredba stvara bazu s 8 ponavljajućih stavki i izvodima za zadnjih 6 mjeseci (u
 treba prepoznati: plaća jednom kasni 3 dana, Netflix poskupi, jedan mjesec izostane
 najam, a u zadnjem mjesecu plaća. Isti `--seed` uvijek daje iste podatke.
 
+### Sučelje u pregledniku
+
+```bash
+fin ui                     # ili: fin --db demo.db ui
+```
+
+Otvara lokalnu web stranicu (Streamlit, http://localhost:8501) nad istom bazom.
+Kartice:
+- **Pregled**: stanje računa, graf projekcije s najnižim stanjem, idućih 30 dana i stanje na kraju mjeseca
+- **Očekivano**: ponavljajuće stavke i raspored
+- **Transakcije**: filtri po mjesecu, kategoriji i opisu, troškovi po kategorijama
+- **Izvodi**: uvoz izvoda iz preglednika i popis uvezenih izvoda
+
+Ovo je prva verzija. Dodavanje i uređivanje stavki zasad ide kroz terminal, a usklađivanje
+i izvještaji dolaze u kasnijim milestoneima. Sučelje samo poziva funkcije jezgre.
+
 ### Zapis pravila
 
 Zapis pravila: `monthly_day:5`, `last_workday`, `nth_workday:1`,
@@ -112,6 +128,7 @@ financije/core/      jezgra, sva logika, ne ovisi o sučelju
   sample_data.py     generator probnih podataka (fin demo)
 financije/formats/   ugrađeni formati izvoda (TOML)
 financije/cli.py     terminalsko sučelje `fin` (Typer + Rich)
+financije/ui/app.py  sučelje u pregledniku (Streamlit), `fin ui`
 tests/               pytest testovi za svaki modul jezgre
 data/                primjeri izvoda i formata
 docs/superpowers/    dizajn aplikacije i planovi rada
@@ -126,7 +143,7 @@ docs/superpowers/    dizajn aplikacije i planovi rada
 | III. | **M3** Uvoz izvoda, generator probnih podataka, razvrstavanje | ✅ |
 | III. | **M4** Usklađivanje očekivanog i stvarnog, upozorenja | planirano |
 | III. | **M5** Projekcija od stvarnog stanja s procjenom promjenjivih troškova | planirano |
-| IV. | **M6** Sučelje u Streamlitu | planirano |
+| IV. | **M6** Sučelje u Streamlitu | prva verzija (pregled, transakcije, uvoz) |
 | IV. | **M7** Izvještaji s grafovima, izvoz, dokumentacija | planirano |
 
 Detaljan dizajn: [`docs/superpowers/specs/2026-11-27-financije-design.md`](docs/superpowers/specs/2026-11-27-financije-design.md)

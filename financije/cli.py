@@ -1,5 +1,7 @@
 """Terminalsko sučelje `fin`: tanki sloj iznad jezgre (financije.core)."""
 
+import os
+import subprocess
 import sys
 from contextlib import contextmanager
 from datetime import date, timedelta
@@ -546,3 +548,21 @@ def demo(
         console.print("\n[bold]Namjerno ubačena odstupanja[/bold] (usklađivanje ih treba prepoznati):")
         for a in result.anomalies:
             console.print(f"  • {fmt_date(a.due)} {escape(a.item)}: {escape(a.message)}")
+
+
+@app.command("ui")
+def ui(
+    ctx: typer.Context,
+    port: int = typer.Option(8501, help="Port lokalnog web poslužitelja."),
+):
+    """Otvori sučelje u pregledniku (Streamlit)."""
+    app_path = Path(__file__).resolve().parent / "ui" / "app.py"
+    db = Path(ctx.obj["db"]).resolve()
+    out().print(f"Pokrećem sučelje nad bazom {escape(str(db))} na http://localhost:{port} (Ctrl+C za kraj).")
+    env = {**os.environ, "FINANCIJE_DB": str(db)}
+    try:
+        subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path),
+                        "--server.port", str(port), "--browser.gatherUsageStats", "false",
+                        "--client.toolbarMode", "minimal"], env=env)
+    except KeyboardInterrupt:
+        pass

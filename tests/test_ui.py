@@ -1,0 +1,38 @@
+"""Dimni test sučelja: aplikacija se izvodi bez greške nad praznom i demo bazom."""
+
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from financije.core.sample_data import create_demo
+from financije.core.storage import Storage
+
+AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+APP = str(Path(__file__).resolve().parent.parent / "financije" / "ui" / "app.py")
+
+
+def run_app(monkeypatch, db_path):
+    monkeypatch.setenv("FINANCIJE_DB", str(db_path))
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.run()
+    assert not at.exception, at.exception
+    return at
+
+
+def test_empty_database(monkeypatch, tmp_path):
+    at = run_app(monkeypatch, tmp_path / "prazna.db")
+    assert any("Nema poznatog stanja" in i.value for i in at.info)
+
+
+def test_demo_database(monkeypatch, tmp_path):
+    with Storage(tmp_path / "demo.db") as db:
+        create_demo(db, tmp_path / "izvodi", today=date(2026, 12, 16))
+    at = run_app(monkeypatch, tmp_path / "demo.db")
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics["Stanje računa (16.12.2026.)"] == "292,99 €"
+    assert len(at.tabs) == 4
+    at.slider[0].set_value(6).run()                     # dulja projekcija
+    assert not at.exception
+    at.selectbox[0].set_value(date(2026, 9, 1)).run()   # filtar mjeseca u transakcijama
+    assert not at.exception
