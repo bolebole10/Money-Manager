@@ -31,8 +31,11 @@ def test_demo_database(monkeypatch, tmp_path):
     at = run_app(monkeypatch, tmp_path / "demo.db")
     metrics = {m.label: m.value for m in at.metric}
     assert metrics["Stanje računa (16.12.2026.)"] == "292,99 €"
-    assert len(at.tabs) == 4
+    assert len(at.tabs) == 5
+    assert any("Najam za rujan 2026." in e.value for e in at.error)
     at.slider[0].set_value(6).run()                     # dulja projekcija
     assert not at.exception
-    at.selectbox[0].set_value(date(2026, 9, 1)).run()   # filtar mjeseca u transakcijama
+    at.selectbox(key="transakcije_mjesec").set_value(date(2026, 9, 1)).run()
+    assert not at.exception
+    at.selectbox(key="uskladi_stavka").set_value(2).run()          # najam: pojedinosti
     assert not at.exception

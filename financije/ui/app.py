@@ -3,8 +3,8 @@
 Pokretanje: `fin ui` (ili `streamlit run financije/ui/app.py`). Baza se bira isto kao
 za `fin`: varijabla FINANCIJE_DB ili ~/.financije/financije.db.
 
-Prva verzija: pregled stanja i projekcije, očekivane stavke, transakcije i uvoz izvoda.
-Usklađivanje i izvještaji dolaze u kasnijim milestoneima.
+Prva verzija: pregled stanja i projekcije s upozorenjima, očekivane stavke, usklađivanje,
+transakcije i uvoz izvoda. Uređivanje i izvještaji dolaze u kasnijim milestoneima.
 """
 
 import tempfile
@@ -19,6 +19,9 @@ from financije.core.calendar_hr import add_months, month_name
 from financije.core.importer import available_formats, load_format, parse_statement, save_statement
 from financije.core.money import format_amount
 from financije.core.projection import project
+from financije.core.reconcile import (
+    DEVIATION, MISSING, STATUS_NAMES, SYMBOLS, Reconciliation, run_reconciliation,
+)
 from financije.core.recurrence import describe_rule, item_occurrences
 from financije.core.storage import Storage, default_db_path
 
@@ -45,6 +48,23 @@ def euros(cents: int) -> float:
 
 def month_label(d: date) -> str:
     return f"{month_name(d.month)} {d.year}."
+
+
+def show_alerts(rec: Reconciliation) -> None:
+    """Upozorenja iz usklađivanja: crveno izostalo, žuto odstupanja i kašnjenja."""
+    if rec.as_of is None:
+        return
+    errors = [a.message for a in rec.alerts if a.level == "error"]
+    warnings = [a.message for a in rec.alerts if a.level == "warning"]
+    infos = [a.message for a in rec.alerts if a.level == "info"]
+    if errors:
+        st.error("**Izostalo:**\n" + "\n".join(f"- {m}" for m in errors))
+    if warnings:
+        st.warning("**Odstupanja:**\n" + "\n".join(f"- {m}" for m in warnings))
+    for m in infos:
+        st.info(m)
+    if not rec.alerts:
+        st.success(f"Sve očekivane stavke do {fmt_date(rec.as_of)} su u redu.")
 
 
 # --- Pregled -----------------------------------------------------------------------
@@ -74,7 +94,8 @@ def projection_chart(points: pd.DataFrame, min_row: pd.Series) -> alt.Chart:
     return alt.layer(*layers).properties(height=320)
 
 
-def page_overview(db: Storage) -> None:
+def page_overview(db: Storage, rec: Reconciliation) -> None:
+    show_alerts(rec)
     cp = db.latest_checkpoint()
     items = db.list_recurring(active_only=True)
     if cp is None:
@@ -176,6 +197,60 @@ def page_expected(db: Storage) -> None:
     ]), hide_index=True, width="stretch")
 
 
+# --- Usklađivanje ------------------------------------------------------------------
+
+STATUS_COLORS = {"✓": "#2f9e44", "⚠": "#e8a200", "✗": "#e5484d", "…": "#e8a200"}
+
+
+def page_reconcile(db: Storage, rec: Reconciliation) -> None:
+    if rec.as_of is None:
+        st.info("Nema uvezenih izvoda, pa nema ni usklađivanja. Uvezi izvod u kartici **Izvodi**.")
+        return
+    st.caption(f"Izvodi pokrivaju razdoblje do {fmt_date(rec.as_of)}. Svaka ćelija je jedno pojavljivanje "
+               "stavke u tom mjesecu: ✓ u redu · ⚠ odstupa datum ili iznos · ✗ izostalo · … kasni · "
+               "• predstoji · – preskočeno · * ručna odluka.")
+    periods = sorted({r.period for r in rec.results})
+    items = dict(sorted({r.item.id: r.item for r in rec.results}.items()))
+    grid = []
+    for item_id, item in items.items():
+        row = {"Stavka": item.name}
+        for p in periods:
+            here = [r for r in rec.results if r.item.id == item_id and r.period == p]
+            row[month_label(p)] = " ".join(SYMBOLS[r.status] + ("*" if r.manual else "") for r in here)
+        grid.append(row)
+    frame = pd.DataFrame(grid)
+
+    def colour(value):
+        for symbol, color in STATUS_COLORS.items():
+            if isinstance(value, str) and symbol in value:
+                return f"color: {color}; font-weight: bold; text-align: center"
+        return "text-align: center"
+
+    st.dataframe(frame.style.map(colour, subset=frame.columns[1:]), hide_index=True, width="stretch")
+
+    show_alerts(rec)
+
+    st.subheader("Pojedinosti stavke")
+    item_id = st.selectbox("Stavka", list(items), format_func=lambda i: f"#{i} {items[i].name}",
+                           key="uskladi_stavka")
+    rows = []
+    for r in (r for r in rec.results if r.item.id == item_id):
+        status = f"{SYMBOLS[r.status]} {STATUS_NAMES[r.status]}"
+        if r.status == DEVIATION:
+            status += " (" + ", ".join((["datum"] if r.date_off else []) + (["iznos"] if r.amount_off else [])) + ")"
+        rows.append({
+            "Mjesec": month_label(r.period),
+            "Očekivano": f"{fmt_date(r.occurrence.due)}  {format_amount(r.item.amount_cents)}",
+            "Stvarno": (f"{fmt_date(r.transaction.date)}  {format_amount(r.transaction.amount_cents)}"
+                        f"  (#{r.transaction.id})") if r.transaction else "—",
+            "Status": status + (" · ručno" if r.manual else ""),
+        })
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    if any(r.status == MISSING for r in rec.results if r.item.id == item_id):
+        st.caption(f"Ako je stavka plaćena s drugim opisom: `fin povezi {item_id} DATUM ID_TRANSAKCIJE`; "
+                   f"ako je taj mjesec namjerno izostala: `fin preskoci {item_id} DATUM`.")
+
+
 # --- Transakcije ------------------------------------------------------------------
 
 def spending_chart(df: pd.DataFrame) -> alt.Chart:
@@ -206,7 +281,7 @@ def page_transactions(db: Storage) -> None:
 
     months = sorted(df["mjesec"].unique(), reverse=True)
     f1, f2, f3 = st.columns([1, 1, 2])
-    month = f1.selectbox("Mjesec", ["Svi"] + months,
+    month = f1.selectbox("Mjesec", ["Svi"] + months, key="transakcije_mjesec",
                          format_func=lambda m: m if m == "Svi" else month_label(m))
     cat = f2.selectbox("Kategorija", ["Sve"] + sorted(df["kategorija"].unique()))
     text = f3.text_input("Opis sadrži", "")
@@ -290,6 +365,9 @@ def page_imports(db: Storage) -> None:
                     if result.checkpoint:
                         msg += f" Stanje računa na {fmt_date(result.checkpoint.date)}: " \
                                f"{format_amount(result.checkpoint.balance_cents)}."
+                    alerts = [a for a in run_reconciliation(db).alerts if a.level != "info"]
+                    msg += (f" Usklađivanje: {len(alerts)} upozorenja (vidi Pregled ili Usklađivanje)."
+                            if alerts else " Usklađivanje: sve je u redu.")
                 st.session_state["import_message"] = msg
                 st.rerun()
 
@@ -316,12 +394,15 @@ def main() -> None:
     st.caption(f"Baza: `{db_path}`")
 
     with Storage(db_path) as db:
-        overview, expected, transactions, imports = st.tabs(
-            ["Pregled", "Očekivano", "Transakcije", "Izvodi"])
+        rec = run_reconciliation(db)
+        overview, expected, reconciliation, transactions, imports = st.tabs(
+            ["Pregled", "Očekivano", "Usklađivanje", "Transakcije", "Izvodi"])
         with overview:
-            page_overview(db)
+            page_overview(db, rec)
         with expected:
             page_expected(db)
+        with reconciliation:
+            page_reconcile(db, rec)
         with transactions:
             page_transactions(db)
         with imports:

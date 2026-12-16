@@ -86,6 +86,25 @@ Transakcija dobiva kategoriju ponavljajuće stavke koju prepoznaje (`--prepoznaj
 prvog pravila ključnih riječi koje odgovara opisu, inače „Nerazvrstano”. Nova baza
 već ima pravila za česte trgovine i benzinske postaje.
 
+### Usklađivanje i upozorenja
+
+```bash
+fin uskladi                       # mreža stavka × mjesec: ✓ u redu, ⚠ odstupa, ✗ izostalo...
+fin uskladi --stavka 2            # pojedinosti jedne stavke (očekivano / stvarno)
+fin upozorenja                    # „Najam za rujan 2026.: nije plaćeno (očekivano 07.09.)”
+fin povezi 2 7.9.2026 115         # transakcija #115 je najam za rujan (drugi opis)
+fin preskoci 3 15.11.2026         # Netflix pauziran u studenom, bez upozorenja
+fin odvezi 2 7.9.2026             # poništi ručnu odluku
+```
+
+Aplikacija sama prepoznaje koje su se očekivane stavke dogodile na izvodu. Transakcija
+mora imati isti predznak, opis mora sadržavati tekst za prepoznavanje (`--prepoznaj`),
+a datum mora biti unutar 7 dana od očekivanog. Upozorava kad datum ili iznos odstupa
+(uz toleranciju iznosa po stavci) i kad stavka izostane. Najam plaćen 7.12. jer je
+5.12. subota nije odstupanje. Provjeravaju se samo razdoblja koja pokrivaju uvezeni
+izvodi, a uvoz izvoda sam pokreće usklađivanje. Ručne odluke (`povezi`, `preskoci`)
+imaju prednost i usklađivanje ih nikad ne mijenja.
+
 ### Probni podaci
 
 ```bash
@@ -105,13 +124,14 @@ fin ui                     # ili: fin --db demo.db ui
 
 Otvara lokalnu web stranicu (Streamlit, http://localhost:8501) nad istom bazom.
 Kartice:
-- **Pregled**: stanje računa, graf projekcije s najnižim stanjem, idućih 30 dana i stanje na kraju mjeseca
+- **Pregled**: upozorenja (izostalo, odstupanja), stanje računa, graf projekcije s najnižim stanjem, idućih 30 dana i stanje na kraju mjeseca
 - **Očekivano**: ponavljajuće stavke i raspored
+- **Usklađivanje**: mreža stavka × mjesec, upozorenja i pojedinosti svake stavke
 - **Transakcije**: filtri po mjesecu, kategoriji i opisu, troškovi po kategorijama
 - **Izvodi**: uvoz izvoda iz preglednika i popis uvezenih izvoda
 
-Ovo je prva verzija. Dodavanje i uređivanje stavki zasad ide kroz terminal, a usklađivanje
-i izvještaji dolaze u kasnijim milestoneima. Sučelje samo poziva funkcije jezgre.
+Ovo je prva verzija. Dodavanje i uređivanje stavki te ručno povezivanje zasad idu kroz
+terminal, a izvještaji dolaze u kasnijim milestoneima. Sučelje samo poziva funkcije jezgre.
 
 ### Zapis pravila
 
@@ -142,6 +162,7 @@ financije/core/      jezgra, sva logika, ne ovisi o sučelju
   storage.py         SQLite pohrana
   importer.py        uvoz izvoda (CSV, XLSX), deduplikacija
   categorize.py      razvrstavanje po pravilima ključnih riječi
+  reconcile.py       usklađivanje očekivanog i stvarnog, upozorenja
   projection.py      projekcija stanja
   sample_data.py     generator probnih podataka (fin demo)
 financije/formats/   ugrađeni formati izvoda (TOML)
@@ -160,7 +181,7 @@ pokreni.py           pokretanje cijele aplikacije jednom naredbom
 | II. | **M1** Jezgra: model podataka, pohrana, pravila ponavljanja | ✅ |
 | II. | **M2** Osnovna projekcija stanja i terminalsko sučelje `fin` | ✅ |
 | III. | **M3** Uvoz izvoda, generator probnih podataka, razvrstavanje | ✅ |
-| III. | **M4** Usklađivanje očekivanog i stvarnog, upozorenja | planirano |
+| III. | **M4** Usklađivanje očekivanog i stvarnog, upozorenja | ✅ |
 | III. | **M5** Projekcija od stvarnog stanja s procjenom promjenjivih troškova | planirano |
 | IV. | **M6** Sučelje u Streamlitu | prva verzija (pregled, transakcije, uvoz) |
 | IV. | **M7** Izvještaji s grafovima, izvoz, dokumentacija | planirano |

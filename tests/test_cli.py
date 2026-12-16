@@ -180,7 +180,71 @@ def test_demo(run, tmp_path):
     assert r.exit_code == 0, r.output
     assert "Dodano 8 ponavljajućih stavki" in r.output
     assert "7 izvoda" in r.output and "01.06.2026. – 16.12.2026." in r.output
-    assert "najam za rujan nije plaćen" in r.output
+    assert "Najam za rujan 2026.: nije plaćeno" in r.output
     assert len(list((tmp_path / "izvodi").glob("*.csv"))) == 7
     r = run("demo", "--danas", "2026-12-16", "--mapa", str(tmp_path / "izvodi"))
     assert r.exit_code == 1 and "već sadrži" in r.output
+
+
+# --- M4: usklađivanje -------------------------------------------------------------
+
+@pytest.fixture
+def demo_run(run, tmp_path):
+    r = run("demo", "--danas", "2026-12-16", "--mapa", str(tmp_path / "izvodi"))
+    assert r.exit_code == 0, r.output
+    return run
+
+
+def test_demo_reports_found_anomalies(run, tmp_path):
+    r = run("demo", "--danas", "2026-12-16", "--mapa", str(tmp_path / "izvodi"))
+    assert "ubačeno 6 odstupanja; usklađivanje je pronašlo 6 upozorenja" in r.output
+    assert "Najam za rujan 2026.: nije plaćeno (očekivano 07.09.)" in r.output
+
+
+def test_grid_and_details(demo_run):
+    r = demo_run("uskladi")
+    assert r.exit_code == 0, r.output
+    assert "ruj 26" in r.output and "#2 Najam" in r.output and "✗" in r.output
+    r = demo_run("uskladi", "--stavka", "2")
+    assert r.exit_code == 0, r.output
+    assert "07.12.2026.  -400,00 €" in r.output and "izostalo" in r.output
+
+
+def test_skip_link_unlink(demo_run):
+    r = demo_run("preskoci", "2", "5.9.2026")              # nominalni datum je dovoljan
+    assert r.exit_code == 0, r.output
+    assert "Najam za rujan" not in demo_run("upozorenja").output
+    r = demo_run("transakcija", "dodaj", "30.11.2026.", "1450", "Gotovina od poslodavca")
+    tx_id = r.output.split("#")[1].split(":")[0]
+    r = demo_run("povezi", "1", "30.11.2026", tx_id)
+    assert r.exit_code == 0 and "u redu" in r.output, r.output
+    assert "Plaća za studeni" not in demo_run("upozorenja").output
+    r = demo_run("odvezi", "2", "07.09.2026.")
+    assert "izostalo" in r.output
+    assert "Najam za rujan" in demo_run("upozorenja").output
+
+
+@pytest.mark.parametrize("args,msg", [
+    (("povezi", "2", "6.9.2026", "5"), "nema pojavljivanje"),
+    (("povezi", "99", "6.9.2026", "5"), "#99"),
+    (("povezi", "2", "7.9.2026", "9999"), "#9999"),
+    (("odvezi", "2", "7.9.2026"), "nema ručne odluke"),
+    (("uskladi", "--stavka", "99"), "#99"),
+])
+def test_reconcile_errors_are_friendly(demo_run, args, msg):
+    r = demo_run(*args)
+    assert r.exit_code == 1 and msg in r.output and "Traceback" not in r.output, r.output
+
+
+def test_reconcile_without_statements(run):
+    assert "Nema uvezenih izvoda" in run("upozorenja").output
+    assert "Nema uvezenih izvoda" in run("uskladi").output
+
+
+def test_import_runs_reconciliation(run, tmp_path):
+    run("stavka", "dodaj", "Najam", "-400", "--pravilo", "monthly_day:5", "--pomak", "next", "--prepoznaj", "NAJAM")
+    path = tmp_path / "izvod.csv"
+    path.write_text("datum;opis;iznos;stanje\n01.11.2026.;LIDL;-5,00;995,00\n30.11.2026.;LIDL;-5,00;990,00\n",
+                    encoding="utf-8")
+    r = run("uvoz", str(path))
+    assert "Usklađivanje nakon uvoza" in r.output and "Najam za studeni 2026.: nije plaćeno" in r.output

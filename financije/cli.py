@@ -22,6 +22,10 @@ from .core.models import CATEGORY_KINDS, BalanceCheckpoint, CategoryRule, Recurr
 from .core.money import format_amount, parse_amount
 from .core.projection import project
 from .core.recurrence import describe_rule, item_occurrences, parse_rule_spec
+from .core.reconcile import (
+    DEVIATION, LATE, MISSING, OK, SKIPPED, STATUS_NAMES, SYMBOLS, UNMATCHABLE, UPCOMING,
+    Reconciliation, find_occurrence, run_reconciliation,
+)
 from .core.sample_data import create_demo
 from .core.storage import Storage, default_db_path
 
@@ -503,6 +507,8 @@ def uvoz(
                             "(može se zadati s --zavrsno-stanje).")
         result = save_statement(db, parsed, closing, optional_date(od), optional_date(do))
         _print_import(db, result)
+        out().print()
+        _print_alerts(run_reconciliation(db), title="Usklađivanje nakon uvoza")
 
 
 @app.command("izvodi")
@@ -548,9 +554,12 @@ def demo(
         console.print(f"Izvodi su spremljeni u mapu {escape(str(folder))}.")
         console.print(f"Stanje računa na {fmt_date(last.period_to)}: "
                       f"[bold]{format_amount(result.imports[-1].checkpoint.balance_cents)}[/bold]")
-        console.print("\n[bold]Namjerno ubačena odstupanja[/bold] (usklađivanje ih treba prepoznati):")
-        for a in result.anomalies:
-            console.print(f"  • {fmt_date(a.due)} {escape(a.item)}: {escape(a.message)}")
+        rec = run_reconciliation(db)
+        console.print()
+        _print_alerts(rec, title="Usklađivanje")
+        found = sum(1 for a in rec.alerts if a.level != "info")
+        console.print(f"\nU izvode je namjerno ubačeno {len(result.anomalies)} odstupanja; "
+                      f"usklađivanje je pronašlo {found} upozorenja. Mreža: 'fin --db {escape(str(ctx.obj['db']))} uskladi'.")
 
 
 @app.command("ui")
@@ -590,3 +599,148 @@ def _wait_for_port(port: int, proc: subprocess.Popen, timeout: float = 30) -> bo
                 return True
         time.sleep(0.3)
     return False
+
+
+# --- usklađivanje -----------------------------------------------------------------
+
+_STATUS_STYLE = {OK: "green", DEVIATION: "yellow", MISSING: "bold red", LATE: "yellow",
+                 UPCOMING: "dim", SKIPPED: "dim", UNMATCHABLE: "dim"}
+_LEVEL_STYLE = {"error": ("red", "✗"), "warning": ("yellow", "⚠"), "info": ("cyan", "i")}
+
+
+def _print_alerts(rec: Reconciliation, title: str = "Upozorenja") -> None:
+    console = out()
+    if rec.as_of is None:
+        console.print("Nema uvezenih izvoda, pa nema ni usklađivanja. Uvezi izvod s 'fin uvoz DATOTEKA'.")
+        return
+    if not rec.alerts:
+        console.print(f"[green]{title}: sve očekivane stavke do {fmt_date(rec.as_of)} su u redu.[/green]")
+        return
+    console.print(f"[bold]{title}[/bold] (izvodi do {fmt_date(rec.as_of)}):")
+    for a in rec.alerts:
+        style, mark = _LEVEL_STYLE[a.level]
+        console.print(f"  [{style}]{mark}[/{style}] {escape(a.message)}")
+
+
+def _symbol(status: str, manual: bool = False) -> str:
+    style = _STATUS_STYLE[status]
+    return f"[{style}]{SYMBOLS[status]}[/{style}]" + ("*" if manual else "")
+
+
+@app.command("upozorenja")
+def upozorenja(ctx: typer.Context):
+    """Odstupanja između očekivanog i izvoda: izostale, zakašnjele i promijenjene stavke."""
+    with open_db(ctx) as db:
+        _print_alerts(run_reconciliation(db))
+
+
+@app.command("uskladi")
+def uskladi(
+    ctx: typer.Context,
+    detalji: bool = typer.Option(False, "--detalji", help="Popis po pojavljivanjima umjesto mreže."),
+    stavka: int = typer.Option(None, metavar="ID", help="Samo ova stavka (uz --detalji)."),
+):
+    """Usklađivanje: koje su se očekivane stavke dogodile na izvodu (mreža stavka × mjesec)."""
+    with open_db(ctx) as db:
+        rec = run_reconciliation(db)
+        console = out()
+        if rec.as_of is None:
+            _print_alerts(rec)
+            return
+        results = [r for r in rec.results if stavka is None or r.item.id == stavka]
+        if stavka is not None and not results:
+            raise ValueError(f"Za stavku #{stavka} nema pojavljivanja u razdoblju izvoda.")
+        if detalji or stavka is not None:
+            table = Table(title=f"Usklađivanje (izvodi do {fmt_date(rec.as_of)})")
+            for col in ("Stavka", "Mjesec", "Očekivano", "Stvarno", "Status"):
+                table.add_column(col)
+            for r in results:
+                expected = f"{fmt_date(r.occurrence.due)}  {format_amount(r.item.amount_cents)}"
+                actual = "—"
+                if r.transaction:
+                    t = r.transaction
+                    actual = f"{fmt_date(t.date)}  {format_amount(t.amount_cents)}  (#{t.id})"
+                status = f"{_symbol(r.status)} {STATUS_NAMES[r.status]}"
+                if r.status == DEVIATION:
+                    parts = (["datum"] if r.date_off else []) + (["iznos"] if r.amount_off else [])
+                    status += f" ({', '.join(parts)})"
+                if r.manual:
+                    status += " · ručno"
+                table.add_row(f"#{r.item.id} {escape(r.item.name)}", f"{month_name(r.period.month)} {r.period.year}.",
+                              expected, actual, status)
+            console.print(table)
+        else:
+            periods = sorted({r.period for r in results})
+            table = Table(title=f"Usklađivanje (izvodi do {fmt_date(rec.as_of)})")
+            table.add_column("Stavka")
+            for p in periods:
+                table.add_column(f"{month_name(p.month)[:3]} {p.year % 100:02d}", justify="center")
+            items = dict(sorted({r.item.id: r.item for r in results}.items()))
+            for item_id, item in items.items():
+                cells = []
+                for p in periods:
+                    here = [r for r in results if r.item.id == item_id and r.period == p]
+                    cells.append(" ".join(_symbol(r.status, r.manual) for r in here) or "")
+                table.add_row(f"#{item_id} {escape(item.name)}", *cells)
+            console.print(table)
+            console.print("[green]✓[/green] u redu  [yellow]⚠[/yellow] odstupa  [bold red]✗[/bold red] izostalo  "
+                          "[yellow]…[/yellow] kasni  • predstoji  – preskočeno  * ručna odluka")
+            console.print("Pojedinosti: 'fin uskladi --detalji' ili 'fin uskladi --stavka ID'.")
+        console.print()
+        _print_alerts(rec)
+
+
+def _occurrence(db: Storage, item_id: int, datum: str):
+    item = db.get_recurring(item_id)
+    return item, find_occurrence(item, parse_date(datum))
+
+
+def _print_occurrence_status(db: Storage, item_id: int, due: date) -> None:
+    rec = run_reconciliation(db)
+    r = next((r for r in rec.results if r.item.id == item_id and r.occurrence.due == due), None)
+    if r is not None:
+        out().print(f"Status: {_symbol(r.status)} {STATUS_NAMES[r.status]}")
+
+
+@app.command("povezi")
+def povezi(
+    ctx: typer.Context,
+    item_id: int = typer.Argument(..., metavar="ID_STAVKE"),
+    datum: str = typer.Argument(..., help="Očekivani datum pojavljivanja (iz 'fin uskladi --detalji')."),
+    tx_id: int = typer.Argument(..., metavar="ID_TRANSAKCIJE"),
+):
+    """Ručno poveži transakciju s pojavljivanjem stavke (npr. najam plaćen s drugim opisom)."""
+    with open_db(ctx) as db:
+        item, o = _occurrence(db, item_id, datum)
+        t = db.get_transaction(tx_id)
+        db.set_manual_link(item.id, o.due, t.id)
+        out().print(f"Povezano: {escape(item.name)} ({fmt_date(o.due)}) ↔ transakcija #{t.id} "
+                    f"{fmt_date(t.date)} {escape(t.description)} {format_amount(t.amount_cents)}")
+        _print_occurrence_status(db, item.id, o.due)
+
+
+@app.command("preskoci")
+def preskoci(
+    ctx: typer.Context,
+    item_id: int = typer.Argument(..., metavar="ID_STAVKE"),
+    datum: str = typer.Argument(..., help="Očekivani datum pojavljivanja."),
+):
+    """Označi pojavljivanje kao preskočeno (npr. pretplata pauzirana taj mjesec)."""
+    with open_db(ctx) as db:
+        item, o = _occurrence(db, item_id, datum)
+        db.set_manual_link(item.id, o.due, None)
+        out().print(f"Preskočeno: {escape(item.name)} ({fmt_date(o.due)}); za to pojavljivanje nema upozorenja.")
+
+
+@app.command("odvezi")
+def odvezi(
+    ctx: typer.Context,
+    item_id: int = typer.Argument(..., metavar="ID_STAVKE"),
+    datum: str = typer.Argument(..., help="Očekivani datum pojavljivanja."),
+):
+    """Poništi ručnu odluku (povezano ili preskočeno); pojavljivanje se opet usklađuje samo."""
+    with open_db(ctx) as db:
+        item, o = _occurrence(db, item_id, datum)
+        db.remove_manual_link(item.id, o.due)
+        out().print(f"Ručna odluka za {escape(item.name)} ({fmt_date(o.due)}) je poništena.")
+        _print_occurrence_status(db, item.id, o.due)
