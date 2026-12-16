@@ -248,3 +248,19 @@ def test_import_runs_reconciliation(run, tmp_path):
                     encoding="utf-8")
     r = run("uvoz", str(path))
     assert "Usklađivanje nakon uvoza" in r.output and "Najam za studeni 2026.: nije plaćeno" in r.output
+
+
+# --- M5: povezana projekcija --------------------------------------------------------
+
+def test_linked_projection(demo_run):
+    r = demo_run("projekcija", "--mjeseci", "2")
+    assert r.exit_code == 0, r.output
+    assert "stanje 292,99 €, s izvoda" in r.output
+    assert "Plaća za studeni (zaostalo)" in r.output and "Najam za rujan (zaostalo)" in r.output
+    assert "Procjena promjenjivih troškova" in r.output and "Hrana" in r.output
+    assert "Pesimistično" in r.output and "Optimistično" in r.output
+    r = demo_run("projekcija", "--mjeseci", "2", "--bez-zaostalih", "--bez-procjene")
+    assert r.exit_code == 0, r.output
+    assert "nisu uključene" in r.output and "nisu uključeni" in r.output
+    assert "Pesimistično" not in r.output
+    assert "(zaostalo)" not in r.output.split("Očekivane promjene")[1]

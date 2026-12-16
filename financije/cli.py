@@ -20,7 +20,7 @@ from .core.categorize import recategorize
 from .core.importer import ImportResult, load_format, parse_statement, save_statement
 from .core.models import CATEGORY_KINDS, BalanceCheckpoint, CategoryRule, RecurringItem, Transaction
 from .core.money import format_amount, parse_amount
-from .core.projection import project
+from .core.forecast import build_forecast, overdue_label
 from .core.recurrence import describe_rule, item_occurrences, parse_rule_spec
 from .core.reconcile import (
     DEVIATION, LATE, MISSING, OK, SKIPPED, STATUS_NAMES, SYMBOLS, UNMATCHABLE, UPCOMING,
@@ -330,28 +330,53 @@ def stanje(
 def projekcija(
     ctx: typer.Context,
     mjeseci: int = typer.Option(3, help="Koliko mjeseci unaprijed."),
-    stanje_: str = typer.Option(None, "--stanje", help="Početno stanje (inače zadnje upisano)."),
+    stanje_: str = typer.Option(None, "--stanje", help="Početno stanje (inače zadnje poznato)."),
     od: str = typer.Option(None, help="Datum početnog stanja uz --stanje (zadano: danas)."),
+    bez_zaostalih: bool = typer.Option(False, "--bez-zaostalih", help="Ne uključuj izostale i zakašnjele stavke."),
+    bez_procjene: bool = typer.Option(False, "--bez-procjene", help="Bez procjene promjenjivih troškova."),
 ):
-    """Projekcija stanja računa za idućih nekoliko mjeseci."""
+    """Projekcija stanja: od stvarnog stanja, s zaostalim stavkama i procjenom promjenjivih troškova."""
     with open_db(ctx) as db:
-        if mjeseci < 1:
-            raise ValueError("Broj mjeseci mora biti barem 1.")
-        if stanje_ is not None:
-            start, balance = optional_date(od, date.today()), parse_amount(stanje_)
-        else:
-            cp = db.latest_checkpoint()
-            if cp is None:
-                raise ValueError("Nema poznatog stanja. Upiši ga s 'fin stanje IZNOS' ili koristi --stanje.")
-            start, balance = cp.date, cp.balance_cents
-        end = add_months(start, mjeseci)
-        p = project(start, balance, end, db.list_recurring(active_only=True),
-                    db.list_transactions(start + timedelta(days=1), end))
-
+        balance = parse_amount(stanje_) if stanje_ is not None else None
+        start = optional_date(od, date.today()) if stanje_ is not None else None
+        fc = build_forecast(db, mjeseci, start, balance, include_overdue=not bez_zaostalih,
+                            include_variable=not bez_procjene)
+        p = fc.projection
         console = out()
-        console.print(f"Projekcija od {fmt_date(start)} (stanje {format_amount(balance)}) do {fmt_date(end)}")
+        origin = {"import": "s izvoda", "manual": "ručno upisano", "argument": "zadano"}[fc.source]
+        console.print(f"Projekcija od {fmt_date(p.start_date)} (stanje {format_amount(p.start_balance_cents)}, "
+                      f"{origin}) do {fmt_date(p.end_date)}")
 
-        events = Table(title="Očekivane promjene")
+        if fc.overdue:
+            total = sum(r.item.amount_cents for r in fc.overdue)
+            if fc.include_overdue:
+                console.print(f"Zaostale stavke uključene su na {fmt_date(p.days[0].date)} "
+                              f"(ukupno {format_amount(total)}; isključi s --bez-zaostalih):")
+            else:
+                console.print(f"Zaostale stavke [bold]nisu[/bold] uključene (ukupno {format_amount(total)}):")
+            for r in fc.overdue:
+                console.print(f"  • {escape(overdue_label(r))}: {format_amount(r.item.amount_cents)} "
+                              f"(očekivano {fmt_date(r.occurrence.due)})")
+
+        est = fc.estimate
+        if not fc.include_variable:
+            console.print("Promjenjivi troškovi nisu uključeni (--bez-procjene).")
+        elif not est.available:
+            console.print("Promjenjivi troškovi nisu procijenjeni: izvodi još ne pokrivaju nijedan cijeli mjesec.")
+        else:
+            months_used = ", ".join(f"{month_name(m.month)} {m.year}." for m in est.months)
+            table = Table(title="Procjena promjenjivih troškova", caption=f"iz izvoda za: {months_used}")
+            table.add_column("Kategorija")
+            table.add_column("Mjesečno (medijan)", justify="right")
+            table.add_column("Raspon", justify="right")
+            for c in est.categories:
+                table.add_row(escape(c.category.name), format_amount(c.monthly_cents),
+                              f"{format_amount(c.low_cents)} – {format_amount(c.high_cents)}")
+            table.add_row("[bold]Ukupno[/bold]", f"[bold]{format_amount(est.monthly_cents)}[/bold]",
+                          f"{format_amount(est.low_cents)} – {format_amount(est.high_cents)}")
+            console.print(table)
+
+        events = Table(title="Očekivane promjene (bez dnevnih promjenjivih troškova)")
         events.add_column("Datum")
         events.add_column("Stavka")
         events.add_column("Iznos", justify="right")
@@ -363,6 +388,8 @@ def projekcija(
                 if last and day.balance_cents < 0:
                     bal = f"[red]{bal}[/red]"
                 label = escape(e.label) + (" (jednokratno)" if e.kind == "one_off" else "")
+                if e.kind == "overdue":
+                    label = f"[yellow]{label}[/yellow]"
                 events.add_row(fmt_date(day.date) if i == 0 else "", label, format_amount(e.amount_cents), bal)
         if events.row_count:
             console.print(events)
@@ -371,17 +398,26 @@ def projekcija(
 
         months = Table(title="Stanje na kraju mjeseca")
         months.add_column("Mjesec")
-        months.add_column("Stanje", justify="right")
-        for d, bal in p.month_ends:
-            months.add_row(f"{month_name(d.month)} {d.year}.", format_amount(bal))
+        if p.has_range:
+            for col in ("Očekivano", "Optimistično", "Pesimistično"):
+                months.add_column(col, justify="right")
+        else:
+            months.add_column("Stanje", justify="right")
+        ends = [(f"{month_name(d.month)} {d.year}.", p.day(d)) for d, _ in p.month_ends]
         if p.days and p.days[-1].date not in {d for d, _ in p.month_ends}:
-            months.add_row(f"{fmt_date(p.days[-1].date)} (kraj projekcije)",
-                           format_amount(p.days[-1].balance_cents))
+            ends.append((f"{fmt_date(p.days[-1].date)} (kraj projekcije)", p.days[-1]))
+        for label, day in ends:
+            values = [day.balance_cents] + ([day.high_cents, day.low_cents] if p.has_range else [])
+            months.add_row(label, *(f"[red]{format_amount(v)}[/red]" if v < 0 else format_amount(v) for v in values))
         console.print(months)
 
         console.print(f"Najniže stanje: [bold]{format_amount(p.min_balance_cents)}[/bold] dana {fmt_date(p.min_date)}")
+        if p.has_range:
+            console.print(f"Pesimistično najniže: {format_amount(p.min_low_cents)} dana {fmt_date(p.min_low_date)}")
         if p.min_balance_cents < 0:
             console.print("[bold red]Upozorenje: stanje pada ispod nule![/bold red]")
+        elif p.has_range and p.min_low_cents < 0:
+            console.print("[yellow]Oprez: uz veće promjenjive troškove stanje bi moglo pasti ispod nule.[/yellow]")
 
 
 # --- kategorije i pravila razvrstavanja ------------------------------------------

@@ -58,8 +58,17 @@ fin transakcija dodaj 20.12.2026. -120 "Božićni pokloni"
 fin stanje 230,50
 fin raspored --mjeseci 2                    # što dolazi i kada
 fin projekcija --mjeseci 3                  # stanje po danima, kraj mjeseca, najniže stanje
+fin projekcija --bez-zaostalih --bez-procjene
 fin projekcija --stanje 500 --od 1.12.2026  # bez upisanog stanja
 ```
+
+Projekcija kreće od zadnjeg stvarnog stanja: s uvezenog izvoda ili ručno upisanog.
+Stavke koje su već plaćene, i one plaćene unaprijed, ne broje se ponovno, a ni
+preskočene. Izostale i zakašnjele stavke ulaze na prvi dan s oznakom „zaostalo”,
+jer je novac i dalje dužan ili očekivan. Promjenjivi troškovi (kategorije vrste
+`variable`: hrana, gorivo, izlasci) procjenjuju se kao medijan zadnja 3 puna mjeseca
+izvoda i raspoređuju jednako po danima. Uz očekivano stanje računaju se optimistično
+(najjeftiniji mjesec) i pesimistično (najskuplji mjesec).
 
 ### Uvoz izvoda i razvrstavanje
 
@@ -124,7 +133,9 @@ fin ui                     # ili: fin --db demo.db ui
 
 Otvara lokalnu web stranicu (Streamlit, http://localhost:8501) nad istom bazom.
 Kartice:
-- **Pregled**: upozorenja (izostalo, odstupanja), stanje računa, graf projekcije s najnižim stanjem, idućih 30 dana i stanje na kraju mjeseca
+- **Pregled**: upozorenja (izostalo, odstupanja), stanje računa, graf projekcije s rasponom
+  procjene i najnižim stanjem, prekidači za zaostale stavke i promjenjive troškove, idućih
+  30 dana, stanje na kraju mjeseca i procjena po kategorijama
 - **Očekivano**: ponavljajuće stavke i raspored
 - **Usklađivanje**: mreža stavka × mjesec, upozorenja i pojedinosti svake stavke
 - **Transakcije**: filtri po mjesecu, kategoriji i opisu, troškovi po kategorijama
@@ -163,7 +174,9 @@ financije/core/      jezgra, sva logika, ne ovisi o sučelju
   importer.py        uvoz izvoda (CSV, XLSX), deduplikacija
   categorize.py      razvrstavanje po pravilima ključnih riječi
   reconcile.py       usklađivanje očekivanog i stvarnog, upozorenja
-  projection.py      projekcija stanja
+  variable.py        procjena promjenjivih troškova
+  projection.py      projekcija stanja (tri crte: očekivano, optimistično, pesimistično)
+  forecast.py        povezuje usklađivanje, procjenu i projekciju
   sample_data.py     generator probnih podataka (fin demo)
 financije/formats/   ugrađeni formati izvoda (TOML)
 financije/cli.py     terminalsko sučelje `fin` (Typer + Rich), i kao `python -m financije`
@@ -182,7 +195,7 @@ pokreni.py           pokretanje cijele aplikacije jednom naredbom
 | II. | **M2** Osnovna projekcija stanja i terminalsko sučelje `fin` | ✅ |
 | III. | **M3** Uvoz izvoda, generator probnih podataka, razvrstavanje | ✅ |
 | III. | **M4** Usklađivanje očekivanog i stvarnog, upozorenja | ✅ |
-| III. | **M5** Projekcija od stvarnog stanja s procjenom promjenjivih troškova | planirano |
+| III. | **M5** Projekcija od stvarnog stanja s procjenom promjenjivih troškova | ✅ |
 | IV. | **M6** Sučelje u Streamlitu | prva verzija (pregled, transakcije, uvoz) |
 | IV. | **M7** Izvještaji s grafovima, izvoz, dokumentacija | planirano |
 

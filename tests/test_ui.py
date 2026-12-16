@@ -39,3 +39,15 @@ def test_demo_database(monkeypatch, tmp_path):
     assert not at.exception
     at.selectbox(key="uskladi_stavka").set_value(2).run()          # najam: pojedinosti
     assert not at.exception
+
+
+def test_overview_toggles(monkeypatch, tmp_path):
+    with Storage(tmp_path / "demo.db") as db:
+        create_demo(db, tmp_path / "izvodi", today=date(2026, 12, 16))
+    at = run_app(monkeypatch, tmp_path / "demo.db")
+    assert any(m.label.startswith("Pesimistično najniže") for m in at.metric)
+    for toggle in at.toggle:
+        toggle.set_value(False)
+    at.run()
+    assert not at.exception
+    assert not any(m.label.startswith("Pesimistično najniže") for m in at.metric)

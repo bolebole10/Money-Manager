@@ -18,7 +18,7 @@ import streamlit as st
 from financije.core.calendar_hr import add_months, month_name
 from financije.core.importer import available_formats, load_format, parse_statement, save_statement
 from financije.core.money import format_amount
-from financije.core.projection import project
+from financije.core.forecast import build_forecast, overdue_label
 from financije.core.reconcile import (
     DEVIATION, MISSING, STATUS_NAMES, SYMBOLS, Reconciliation, run_reconciliation,
 )
@@ -69,25 +69,35 @@ def show_alerts(rec: Reconciliation) -> None:
 
 # --- Pregled -----------------------------------------------------------------------
 
-def projection_chart(points: pd.DataFrame, min_row: pd.Series) -> alt.Chart:
+def projection_chart(points: pd.DataFrame, min_row: pd.Series, with_range: bool) -> alt.Chart:
     base = alt.Chart(points).encode(
         x=alt.X("datum:T", title=None, axis=alt.Axis(format="%d.%m.", grid=False)),
     )
     y = alt.Y("stanje:Q", title="Stanje (€)", axis=alt.Axis(**EURO_AXIS))
-    tooltip = [alt.Tooltip("dan:N", title="Datum"), alt.Tooltip("stanje_txt:N", title="Stanje"),
-               alt.Tooltip("promjene:N", title="Promjene")]
-    area = base.mark_area(color=ACCENT, opacity=0.1, interpolate="step-after").encode(y=y)
+    tooltip = [alt.Tooltip("dan:N", title="Datum"), alt.Tooltip("stanje_txt:N", title="Očekivano")]
+    if with_range:
+        tooltip.append(alt.Tooltip("raspon_txt:N", title="Raspon"))
+    tooltip.append(alt.Tooltip("promjene:N", title="Promjene"))
+
+    if with_range:
+        # Pojas između pesimistične i optimistične procjene promjenjivih troškova.
+        band = base.mark_area(color=ACCENT, opacity=0.18, interpolate="step-after").encode(
+            y=alt.Y("pesimisticno:Q", title="Stanje (€)", axis=alt.Axis(**EURO_AXIS)), y2="optimisticno:Q")
+    else:
+        band = base.mark_area(color=ACCENT, opacity=0.1, interpolate="step-after").encode(y=y)
     line = base.mark_line(color=ACCENT, strokeWidth=2, interpolate="step-after").encode(y=y)
     # Nevidljive točke kao veća meta za prelazak mišem.
     hover = base.mark_point(size=120, opacity=0).encode(y=y, tooltip=tooltip)
 
     min_df = pd.DataFrame([min_row])
-    min_point = alt.Chart(min_df).mark_point(filled=True, size=90, color=ACCENT, opacity=1).encode(x="datum:T", y="stanje:Q", tooltip=tooltip)
+    min_point = alt.Chart(min_df).mark_point(filled=True, size=90, color=ACCENT, opacity=1).encode(
+        x="datum:T", y="stanje:Q", tooltip=tooltip)
     min_label = alt.Chart(min_df).mark_text(dy=-14, fontWeight="bold", color=text_color()).encode(
         x="datum:T", y="stanje:Q", text=alt.value(f"najniže {min_row['stanje_txt']}"))
 
-    layers = [area, line, hover, min_point, min_label]
-    if points["stanje"].min() < 0:
+    layers = [band, line, hover, min_point, min_label]
+    lowest = points["pesimisticno"].min() if with_range else points["stanje"].min()
+    if lowest < 0:
         zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(
             color=MUTED, strokeDash=[6, 4], strokeWidth=1.5).encode(y="y:Q")
         layers.insert(0, zero)
@@ -97,41 +107,65 @@ def projection_chart(points: pd.DataFrame, min_row: pd.Series) -> alt.Chart:
 def page_overview(db: Storage, rec: Reconciliation) -> None:
     show_alerts(rec)
     cp = db.latest_checkpoint()
-    items = db.list_recurring(active_only=True)
     if cp is None:
         st.info("Nema poznatog stanja računa. Uvezi izvod (kartica **Izvodi**) ili upiši stanje "
-                "naredbom `fin stanje IZNOS`. Za probne podatke: `fin --db demo.db demo`.")
+                "naredbom `fin stanje IZNOS`. Za probne podatke: `python3 pokreni.py`.")
         return
 
-    months = st.slider("Projekcija za idućih (mjeseci)", 1, 12, 3)
-    end = add_months(cp.date, months)
-    p = project(cp.date, cp.balance_cents, end, items,
-                db.list_transactions(cp.date + timedelta(days=1), end))
+    c1, c2, c3 = st.columns([2, 1, 1])
+    months = c1.slider("Projekcija za idućih (mjeseci)", 1, 12, 3)
+    with_overdue = c2.toggle("Zaostale stavke", value=True,
+                             help="Izostale i zakašnjele stavke ulaze na prvi dan, jer su i dalje dužne/očekivane.")
+    with_variable = c3.toggle("Promjenjivi troškovi", value=True,
+                              help="Procjena iz zadnja 3 puna mjeseca izvoda (hrana, gorivo, izlasci...).")
+    fc = build_forecast(db, months, include_overdue=with_overdue, include_variable=with_variable)
+    p = fc.projection
     unsorted_id = db.uncategorized_id()
     unsorted = sum(1 for t in db.list_transactions() if t.category_id in (None, unsorted_id))
 
-    c1, c2, c3 = st.columns(3)
-    c1.metric(f"Stanje računa ({fmt_date(cp.date)})", format_amount(cp.balance_cents))
-    c2.metric(f"Najniže stanje ({fmt_date(p.min_date)})", format_amount(p.min_balance_cents))
-    c3.metric("Nerazvrstanih transakcija", unsorted)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(f"Stanje računa ({fmt_date(cp.date)})", format_amount(cp.balance_cents))
+    m2.metric(f"Najniže stanje ({fmt_date(p.min_date)})", format_amount(p.min_balance_cents))
+    if p.has_range:
+        m3.metric(f"Pesimistično najniže ({fmt_date(p.min_low_date)})", format_amount(p.min_low_cents))
+    m4.metric("Nerazvrstanih transakcija", unsorted)
     if p.min_balance_cents < 0:
         st.error(f"Upozorenje: stanje pada ispod nule ({format_amount(p.min_balance_cents)} "
                  f"dana {fmt_date(p.min_date)}).")
+    elif p.has_range and p.min_low_cents < 0:
+        st.warning("Oprez: uz veće promjenjive troškove stanje bi moglo pasti ispod nule "
+                   f"({format_amount(p.min_low_cents)} dana {fmt_date(p.min_low_date)}).")
 
-    rows = [{"datum": cp.date, "stanje": euros(cp.balance_cents), "promjene": "polazno stanje"}]
+    rows = [{"datum": p.start_date, "stanje": euros(p.start_balance_cents),
+             "pesimisticno": euros(p.start_balance_cents), "optimisticno": euros(p.start_balance_cents),
+             "promjene": "polazno stanje"}]
     for day in p.days:
         changes = "; ".join(f"{e.label} {format_amount(e.amount_cents)}" for e in day.entries)
-        rows.append({"datum": day.date, "stanje": euros(day.balance_cents), "promjene": changes or "—"})
+        rows.append({"datum": day.date, "stanje": euros(day.balance_cents), "pesimisticno": euros(day.low_cents),
+                     "optimisticno": euros(day.high_cents), "promjene": changes or "—"})
     points = pd.DataFrame(rows)
     points["dan"] = points["datum"].map(fmt_date)
     points["stanje_txt"] = points["stanje"].map(lambda v: format_amount(round(v * 100)))
+    points["raspon_txt"] = [f"{format_amount(round(lo * 100))} – {format_amount(round(hi * 100))}"
+                            for lo, hi in zip(points["pesimisticno"], points["optimisticno"])]
     points["datum"] = pd.to_datetime(points["datum"])
-    min_row = points.loc[points["stanje"].idxmin()]
+    # Isto najniže stanje kao u metrici iznad (dani projekcije, bez polaznog stanja).
+    min_row = points.loc[points["datum"] == pd.Timestamp(p.min_date)].iloc[0]
 
     st.subheader("Projekcija stanja")
-    st.caption(f"Od zadnjeg poznatog stanja {fmt_date(cp.date)} do {fmt_date(end)}: ponavljajuće stavke "
-               "i planirane jednokratne stavke. Procjena promjenjivih troškova dolazi u M5.")
-    st.altair_chart(projection_chart(points, min_row), width="stretch")
+    parts = ["ponavljajuće i planirane stavke"]
+    if with_overdue and fc.overdue:
+        parts.append(f"zaostale stavke na {fmt_date(p.days[0].date)}")
+    if with_variable and fc.estimate.available:
+        parts.append(f"promjenjivi troškovi ~{format_amount(fc.estimate.monthly_cents)} mjesečno "
+                     "(svijetli pojas: raspon od optimistične do pesimistične procjene)")
+    st.caption(f"Od stvarnog stanja {fmt_date(p.start_date)} do {fmt_date(p.end_date)}: " + "; ".join(parts) + ".")
+    st.altair_chart(projection_chart(points, min_row, p.has_range), width="stretch")
+
+    if fc.overdue:
+        state = "uključene" if with_overdue else "nisu uključene"
+        st.markdown(f"**Zaostale stavke** ({state}): " + "; ".join(
+            f"{overdue_label(r)} {format_amount(r.item.amount_cents)}" for r in fc.overdue))
 
     left, right = st.columns(2)
     with left:
@@ -139,7 +173,7 @@ def page_overview(db: Storage, rec: Reconciliation) -> None:
         soon = [
             {"Datum": fmt_date(e.date), "Stavka": e.label, "Iznos": format_amount(e.amount_cents),
              "Stanje nakon": format_amount(day.balance_cents)}
-            for day in p.days if day.date <= cp.date + timedelta(days=30) for e in day.entries
+            for day in p.days if day.date <= p.start_date + timedelta(days=30) for e in day.entries
         ]
         if soon:
             st.dataframe(pd.DataFrame(soon), hide_index=True, width="stretch")
@@ -147,12 +181,33 @@ def page_overview(db: Storage, rec: Reconciliation) -> None:
             st.write("Nema očekivanih promjena.")
     with right:
         st.subheader("Stanje na kraju mjeseca")
-        month_rows = [{"Mjesec": month_label(d), "Stanje": format_amount(b)} for d, b in p.month_ends]
+        month_rows = []
+        for d, _ in p.month_ends:
+            day = p.day(d)
+            row = {"Mjesec": month_label(d), "Očekivano": format_amount(day.balance_cents)}
+            if p.has_range:
+                row["Optimistično"] = format_amount(day.high_cents)
+                row["Pesimistično"] = format_amount(day.low_cents)
+            month_rows.append(row)
         st.dataframe(pd.DataFrame(month_rows), hide_index=True, width="stretch")
 
+        if with_variable:
+            st.subheader("Promjenjivi troškovi")
+            est = fc.estimate
+            if not est.available:
+                st.write("Još nema procjene: izvodi ne pokrivaju nijedan cijeli mjesec.")
+            else:
+                st.dataframe(pd.DataFrame([
+                    {"Kategorija": c.category.name, "Mjesečno (medijan)": format_amount(c.monthly_cents),
+                     "Raspon": f"{format_amount(c.low_cents)} – {format_amount(c.high_cents)}"}
+                    for c in est.categories
+                ]), hide_index=True, width="stretch")
+                st.caption("Iz izvoda za: " + ", ".join(month_label(m) for m in est.months)
+                           + ". Bez transakcija ponavljajućih stavki.")
+
     with st.expander("Tablica projekcije po danima"):
-        table = points[["dan", "promjene", "stanje_txt"]].rename(
-            columns={"dan": "Datum", "promjene": "Promjene", "stanje_txt": "Stanje"})
+        table = points[["dan", "promjene", "stanje_txt", "raspon_txt"]].rename(
+            columns={"dan": "Datum", "promjene": "Promjene", "stanje_txt": "Očekivano", "raspon_txt": "Raspon"})
         st.dataframe(table, hide_index=True, width="stretch")
 
 
