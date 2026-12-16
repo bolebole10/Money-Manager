@@ -65,3 +65,54 @@ def test_empty_range_and_invalid():
     assert (p.min_balance_cents, p.min_date) == (30000, d(2026, 12, 1))
     with pytest.raises(ValueError):
         project(d(2026, 12, 2), 0, d(2026, 12, 1), ITEMS, [])
+
+
+# --- M5: promjenjivi troškovi, zaostale i već plaćene stavke -------------------------
+
+from financije.core.models import Category                                  # noqa: E402
+from financije.core.projection import ProjectionEntry                       # noqa: E402
+from financije.core.variable import CategoryEstimate, VariableEstimate      # noqa: E402
+
+
+def estimate(monthly, low, high):
+    cat = CategoryEstimate(Category(1, "Hrana", "variable"), monthly, low, high, [])
+    return VariableEstimate([d(2026, 11, 1)], [cat])
+
+
+def test_hand_computed_with_variable_spending():
+    # Ručni izračun, stanje 1000,00 € na 30.11.2026., promjenjivi troškovi 310 €/mj.
+    # (optimistično 155 €, pesimistično 620 €); prosinac ima 31 dan -> 10 € (5 €, 20 €) dnevno.
+    #    7.12. Najam  -400 -> 1000 − 400 − 7·10  =  530,00
+    #   30.12.        -> 1000 − 400 − 30·10 =  300,00  (najniže, dan prije plaće)
+    #   31.12. Plaća +1500 -> 1000 − 400 + 1500 − 310 = 1790,00
+    # pesimistično 30.12.: 1000 − 400 − 30·20 = 0,00; 31.12.: 1000 − 400 + 1500 − 620 = 1480,00
+    # optimistično 31.12.: 1000 − 400 + 1500 − 155 = 1945,00
+    items = ITEMS[:2]
+    p = project(d(2026, 11, 30), 100000, d(2026, 12, 31), items, [], variable=estimate(31000, 15500, 62000))
+    assert p.days[0].balance_cents == 99000
+    assert p.day(d(2026, 12, 7)).balance_cents == 53000
+    assert (p.min_balance_cents, p.min_date) == (30000, d(2026, 12, 30))
+    assert (p.min_low_cents, p.min_low_date) == (0, d(2026, 12, 30))
+    last = p.day(d(2026, 12, 31))
+    assert (last.balance_cents, last.high_cents, last.low_cents) == (179000, 194500, 148000)
+    assert last.variable_cents == 31000
+    assert p.month_ends == [(d(2026, 12, 31), 179000)] and p.has_range
+
+
+def test_variable_rate_follows_month_length():
+    # Od 31.12. do 28.2.: puni siječanj i puna veljača -> točno 2 × 280 €, bez greške zaokruživanja.
+    p = project(d(2026, 12, 31), 100000, d(2027, 2, 28), [], [], variable=estimate(28000, 28000, 28000))
+    assert p.day(d(2027, 1, 31)).balance_cents == 72000
+    assert p.day(d(2027, 2, 28)).balance_cents == 44000
+    assert not p.has_range
+
+
+def test_overdue_on_first_day_and_settled_skipped():
+    overdue = [ProjectionEntry(d(2026, 11, 30), -40000, "Najam za studeni (zaostalo)", "overdue")]
+    settled = {(2, d(2026, 12, 7))}                 # prosinački najam već plaćen unaprijed
+    p = project(d(2026, 11, 30), 100000, d(2026, 12, 31), ITEMS[1:2], [], overdue=overdue, settled=settled)
+    first = p.days[0]
+    assert first.date == d(2026, 12, 1) and [e.kind for e in first.entries] == ["overdue"]
+    assert first.balance_cents == 60000
+    assert all(e.kind != "recurring" for day in p.days for e in day.entries)
+    assert p.days[-1].balance_cents == 60000

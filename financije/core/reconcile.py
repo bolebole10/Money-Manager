@@ -116,8 +116,12 @@ def reconcile(
     if not coverage:
         return Reconciliation(None, [])
     as_of = coverage[-1][1]
-    # Do kraja mjeseca zadnjeg izvoda, da se vide i stavke tog mjeseca koje tek dolaze.
-    until = last_day_of_month(as_of.year, as_of.month)
+    # Do kraja mjeseca zadnjeg izvoda (da se vide i stavke tog mjeseca koje tek dolaze), a
+    # barem koliko traje prozor prepoznavanja: stavka plaćena unaprijed (siječanjski najam
+    # 30.12.) tako se prepozna i projekcija je ne broji ponovno.
+    longest_window = max((i.date_window_days for i in items), default=0)
+    month_end = last_day_of_month(as_of.year, as_of.month)
+    until = max(month_end, as_of + timedelta(days=longest_window))
     statement_txs = [t for t in transactions if t.import_id is not None]
     tx_by_id = {t.id: t for t in transactions}
     manual = {(l.recurring_item_id, l.due_date): l for l in links if l.confirmed_by_user}
@@ -178,6 +182,8 @@ def reconcile(
         else:
             r.status = LATE
 
+    # Nakon kraja mjeseca zadržavamo samo ono što je već plaćeno unaprijed.
+    results = [r for r in results if r.occurrence.due <= month_end or r.transaction is not None or r.manual]
     results.sort(key=lambda r: (r.occurrence.due, r.item.name))
     rec = Reconciliation(as_of, coverage, results)
     rec.alerts = build_alerts(rec)

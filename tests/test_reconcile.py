@@ -228,3 +228,10 @@ def test_manual_link_moves_transaction(tmp_path):
         db.set_manual_link(it.id, d(2026, 11, 5), t.id)
         db.set_manual_link(it.id, d(2026, 12, 7), t.id)       # ista transakcija -> stara veza nestaje
         assert [(l.due_date, l.status) for l in db.list_links()] == [(d(2026, 12, 7), "matched")]
+
+
+def test_payment_in_advance_for_next_month_is_recognized():
+    rec = reconcile([item()], [tx(1, d(2026, 12, 7), -40000), tx(2, d(2026, 12, 30), -40000)], [],
+                    [batch(d(2026, 12, 1), d(2026, 12, 31))])
+    assert statuses(rec) == {("Najam", d(2026, 12, 7)): OK, ("Najam", d(2027, 1, 5)): DEVIATION}
+    assert rec.results[1].transaction.id == 2 and rec.results[1].date_diff_days == -6
